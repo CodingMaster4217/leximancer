@@ -13,6 +13,8 @@
 <div id="game"></div>
 
 <div id="hud" class="hidden">
+  <div id="hit-vignette" aria-hidden="true"></div>
+  <div id="hit-direction" aria-hidden="true"></div>
   <div id="crosshair">+</div>
   <div id="topbar">
     <div id="score">You 0 — 0 Bot</div>
@@ -34,7 +36,7 @@
     <div id="stance">Stance: Wand [1]</div>
     <div id="bot-hp">Bot HP: 100</div>
   </div>
-  <div id="spellbook" class="hidden"></div>
+  <div id="spellbook" aria-label="Spell combinations"></div>
   <div id="message"></div>
 </div>
 
@@ -66,7 +68,7 @@
       <p><b>Hold Left Mouse</b> (not casting) charge power shot · <b>Right Click</b> cancels the charge</p>
       <p><b>1/2/3</b> wand / weapon / shield · weapon &amp; shield: <b>Left</b> attack, <b>Right</b> block,
          <b>R + letter</b> chantless 1-letter magic</p>
-      <p><b>B</b> spellbook · <b>Esc</b> pause</p>
+      <p><b>B</b> toggle spell list (shown on the right by default) · <b>Esc</b> pause</p>
     </div>
     <p id="overlay-note"></p>
   </div>

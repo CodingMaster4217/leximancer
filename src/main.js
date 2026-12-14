@@ -3,7 +3,7 @@
 import * as THREE from "three";
 import {
   SPELLS, spellByCombo, matchSpell, evaluateBuffer, bufferQuality,
-  manaCapAt, isUnlocked, unlockTimeForTier,
+  manaCapAt, isUnlocked, unlockTimeForTier, createCastKeyGuard,
 } from "./spells.js";
 
 const $ = (id) => document.getElementById(id);
@@ -30,6 +30,8 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x87a5c4);
 scene.fog = new THREE.Fog(0x87a5c4, 60, 160);
 const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.1, 300);
+camera.up.set(0, 1, 0);
+camera.rotation.order = "YXZ";
 scene.add(camera);
 
 scene.add(new THREE.HemisphereLight(0xcfe4ff, 0x5a4632, 0.95));
@@ -307,6 +309,45 @@ function message(text, seconds = 2.6) {
   message._t = setTimeout(() => { el.textContent = ""; }, seconds * 1000);
 }
 
+function restartHitAnimation(el) {
+  el.classList.remove("flash");
+  // Restart the CSS animation even when hits land in quick succession.
+  void el.offsetWidth;
+  el.classList.add("flash");
+}
+function clearHitIndicator() {
+  for (const id of ["hit-vignette", "hit-direction"]) {
+    $(id).classList.remove("flash", "self", "blocked");
+  }
+}
+function showPlayerHit(sourcePos, { self = false, blocked = false } = {}) {
+  const vignette = $("hit-vignette");
+  const direction = $("hit-direction");
+  vignette.classList.toggle("self", self && !blocked);
+  vignette.classList.toggle("blocked", blocked);
+  restartHitAnimation(vignette);
+
+  if (blocked || !sourcePos) {
+    direction.classList.remove("flash", "self");
+    return;
+  }
+  const dx = sourcePos.x - player.pos.x;
+  const dz = sourcePos.z - player.pos.z;
+  if (Math.hypot(dx, dz) < 0.05) {
+    direction.classList.remove("flash", "self");
+    return;
+  }
+  const forwardX = -Math.sin(player.yaw), forwardZ = -Math.cos(player.yaw);
+  const rightX = Math.cos(player.yaw), rightZ = -Math.sin(player.yaw);
+  const localForward = dx * forwardX + dz * forwardZ;
+  const localRight = dx * rightX + dz * rightZ;
+  const degrees = THREE.MathUtils.radToDeg(Math.atan2(localRight, localForward));
+  direction.style.transform =
+    `translate(-50%, -50%) rotate(${degrees}deg)`;
+  direction.classList.toggle("self", self);
+  restartHitAnimation(direction);
+}
+
 // Returns true if the hit was blocked (fully or chipped).
 function applyDamage(target, rawDamage, sourcePos, attacker) {
   if (game.state !== "fighting" || target.hp <= 0) return false;
@@ -329,7 +370,10 @@ function applyDamage(target, rawDamage, sourcePos, attacker) {
       spendStamina(target, cost);
       dmg = rawDamage * chip;
       spawnParticles(eyePos(target).add(facingDir(target).multiplyScalar(0.8)), 0xffe9b0, 12, 3, 0.35);
-      if (dmg <= 0) return true;
+      if (dmg <= 0) {
+        if (target === player) showPlayerHit(sourcePos, { blocked: true });
+        return true;
+      }
     }
   }
   if (target.barrierHp > 0 && now() < target.barrierUntil) {
@@ -341,8 +385,14 @@ function applyDamage(target, rawDamage, sourcePos, attacker) {
   if (dmg > 0) {
     target.hp = Math.max(0, target.hp - dmg);
     spawnParticles(eyePos(target), 0xff5a4d, 16, 4, 0.5);
-    if (target === player) message(`Hit for ${Math.round(dmg)}!`, 1.2);
+    if (target === player) {
+      showPlayerHit(sourcePos, { self: attacker === player });
+      message(`Hit for ${Math.round(dmg)}!`, 1.2);
+    }
     if (target.hp <= 0) endRound(opponentOf(target), "knockout");
+  } else if (target === player && rawDamage > 0) {
+    // Barrier absorbed the whole hit: subtle cue, not a red HP-loss flash.
+    showPlayerHit(sourcePos, { blocked: true });
   }
   return dmg < rawDamage;
 }
@@ -506,6 +556,7 @@ function fireBuffer(f) {
     if (r.status === "locked") {
       if (Math.random() < 0.85) {
         f.hp = Math.max(0, f.hp - 10);
+        if (f === player) showPlayerHit(null, { self: true });
         spawnParticles(eyePos(f), 0x9a8fb0, 26, 5, 0.6);
         if (f === player) message(`${r.spell.name} is still locked — backlash!`, 2);
         if (f.hp <= 0) endRound(opponentOf(f), "backlash");
@@ -519,6 +570,7 @@ function fireBuffer(f) {
     if (r.status === "backfire") {
       if (Math.random() < 0.8) {
         f.hp = Math.max(0, f.hp - 10);
+        if (f === player) showPlayerHit(null, { self: true });
         spawnParticles(eyePos(f), 0xff4d4d, 30, 6, 0.7);
         if (f === player) message("Backfire! The mangled spell hurts you.", 2);
         if (f.hp <= 0) endRound(opponentOf(f), "backfire");
@@ -599,15 +651,17 @@ function clampToArena(f) {
 
 // ---------------------------------------------------------------- input
 const keys = {};
+const castKeyGuard = createCastKeyGuard();
 let rightHeld = false, leftHeld = false, chantlessArmed = false;
 
 addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   if ([" ", "control"].includes(k) || e.key === " ") e.preventDefault();
   keys[k] = true;
+  const freshCastKey = castKeyGuard.keyDown(k, { repeat: e.repeat });
   if (game.state !== "fighting") return;
 
-  if (k === "b") { $("spellbook").classList.toggle("hidden"); return; }
+  if (k === "b" && !e.repeat) { $("spellbook").classList.toggle("hidden"); return; }
   if (["1", "2", "3"].includes(k)) {
     swapStance(player, { 1: "wand", 2: "weapon", 3: "shield" }[k]);
     return;
@@ -618,7 +672,7 @@ addEventListener("keydown", (e) => {
     message("Chantless: press Q/W/E/A/S/D…", 1.4);
     return;
   }
-  if (chantlessArmed && "qweasd".includes(k) && player.stance !== "wand") {
+  if (chantlessArmed && "qweasd".includes(k) && freshCastKey && player.stance !== "wand") {
     chantlessArmed = false;
     const spell = spellByCombo(k.toUpperCase());
     if (spell && player.mp >= spell.mp && now() >= player.disruptedUntil) {
@@ -628,19 +682,23 @@ addEventListener("keydown", (e) => {
     return;
   }
   if (player.casting) {
-    if ("qweasd".includes(k)) {
+    if ("qweasd".includes(k) && freshCastKey) {
       const segments = player.buffer.split(" ");
       if (segments[segments.length - 1].length < 10) {
         player.buffer += k.toUpperCase();
         player.dissipateAt = 0; // typing resets dissipation countdown
       }
-    } else if (e.key === " ") {
+    } else if (e.key === " " && !e.repeat) {
       const segments = player.buffer.trim().split(" ").filter(Boolean);
       if (segments.length === 1 && player.buffer.trim()) player.buffer = segments[0] + " ";
     }
   }
 });
-addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+addEventListener("keyup", (e) => {
+  const k = e.key.toLowerCase();
+  keys[k] = false;
+  castKeyGuard.keyUp(k);
+});
 
 function swapStance(f, stance) {
   if (f.stance === stance || f.swapTimer > 0) return;
@@ -666,6 +724,10 @@ addEventListener("mousedown", (e) => {
     if (player.stance === "wand") {
       if (now() < player.disruptedUntil) { message("Disrupted!", 1); return; }
       player.casting = true;
+      // Movement keys already held must be released and pressed again before
+      // they can enter the buffer. This also covers resuming after dissipation.
+      castKeyGuard.beginCasting(
+        Object.entries(keys).filter(([, held]) => held).map(([key]) => key));
       const flat = facingDir(player); flat.y = 0;
       const move = moveInputDir();
       player.glideDir.copy(move.lengthSq() > 0 ? move : flat.normalize());
@@ -838,6 +900,7 @@ function clearTransient() {
 }
 function startRound() {
   clearTransient();
+  clearHitIndicator();
   resetFighter(player, 0, 17, 0);
   resetFighter(bot, 0, -17, Math.PI);
   bot.weapon = Math.random() < 0.5 ? "sword" : "dagger";
@@ -910,11 +973,12 @@ function buildSpellbook() {
   const el = $("spellbook");
   const tiers = [["short", "Short — from the start"], ["medium", "Medium — unlocks 0:20"],
     ["long", "Long — unlocks 1:00"], ["higher", "Higher-letter — unlocks 2:20"]];
-  el.innerHTML = "<h3>Spellbook (B)</h3>" + tiers.map(([tier, label]) =>
+  el.innerHTML = "<h2>Spells (B to hide)</h2>" + tiers.map(([tier, label]) =>
     `<h3>${label}</h3>` + SPELLS.filter((s) => s.tier === tier).map((s) =>
       `<div class="spell" data-combo="${s.combo}">
-         <span><span class="combo">${s.combo}</span> ${s.name}</span><span>${s.mp} MP</span>
-       </div><div style="opacity:.75">${s.desc}</div>`).join("")
+         <span class="combo">${s.combo}</span><span>${s.name}</span>
+         <span class="mp">${s.mp} MP</span>
+       </div>`).join("")
   ).join("");
 }
 
@@ -971,9 +1035,10 @@ function updatePlayer(dt) {
 
   // Camera + viewmodel.
   camera.position.copy(eyePos(player));
-  camera.rotation.order = "YXZ";
-  camera.rotation.y = player.yaw;
-  camera.rotation.x = player.pitch;
+  camera.up.set(0, 1, 0);
+  // Set all three Euler angles: the menu orbit uses lookAt(), which can leave
+  // a residual z/roll value that would otherwise slant the gameplay horizon.
+  camera.rotation.set(player.pitch, player.yaw, 0, "YXZ");
   const heldKind = player.stance === "wand" ? "wand"
     : player.stance === "weapon" ? player.weapon : `${player.shield}shield`;
   for (const [kind, mesh] of Object.entries(viewHeld)) mesh.visible = kind === heldKind;
@@ -1106,7 +1171,7 @@ function updateAreasAndEffects() {
 
 function updateBotModel() {
   botGroup.position.copy(bot.pos);
-  botGroup.rotation.y = bot.yaw + Math.PI;
+  botGroup.rotation.y = bot.yaw;
   const heldKind = bot.stance === "wand" ? "wand"
     : bot.stance === "weapon" ? bot.weapon : `${bot.shield}shield`;
   for (const [kind, mesh] of Object.entries(botHeld)) mesh.visible = kind === heldKind;

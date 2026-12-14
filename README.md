@@ -44,7 +44,10 @@ unlocks, mana ladder) and is covered by `tests/spells.test.mjs`.
 - **R + letter**: chantless 1-letter magic while holding a weapon/shield.
   (W/A/S/D are movement keys, so chantless needs this two-key compromise;
   Q and E alone would only cover two of the six 1-letter spells.)
-- **B**: spellbook · **Esc**: pause
+- **B**: toggle the right-side spell list (combination + name, shown by
+  default; locked tiers are shaded) · **Esc**: pause
+- A Q/W/E/A/S/D key already held for movement when casting starts does not
+  enter the buffer; release it and press it again to type that letter
 
 Loadout (sword or dagger; big or small shield) and practice mode
 (bot passive) are chosen on the start screen.
@@ -70,7 +73,10 @@ Loadout (sword or dagger; big or small shield) and practice mode
   and all stances/weapons, blocks and melees up close
 - Best of three, 3:00 rounds (higher HP wins on timeout, tie replays),
   rematch, practice mode, HUD (HP/MP/stamina/stance/buffer/timer/score),
-  unlock announcements, spellbook overlay
+  unlock announcements, right-side spell list shown by default (B toggles it)
+- Player hit feedback: red edge vignette plus a directional arc toward the
+  damage source; backfire/backlash uses a violet self-hit cue, while a hit
+  fully blocked or absorbed by Barrier gets only a subtle gold cue
 
 ## Not yet implemented / simplified
 

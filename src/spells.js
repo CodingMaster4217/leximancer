@@ -150,6 +150,48 @@ export function evaluateBuffer(buffer, elapsedSeconds = 0, rng = Math.random) {
   return { segments, results, totalMp };
 }
 
+/**
+ * Guards spell-buffer entry against keys that were already held for movement
+ * when casting began. A suppressed key must be released and freshly pressed
+ * before it can enter the buffer; browser auto-repeat never counts as typing.
+ */
+export function createCastKeyGuard(alphabet = ALPHABET) {
+  const allowed = new Set(String(alphabet).toUpperCase());
+  const held = new Set();
+  const suppressed = new Set();
+  const normalize = (key) => String(key || "").toUpperCase();
+
+  return {
+    beginCasting(currentlyHeld = []) {
+      for (const key of currentlyHeld) {
+        const normalized = normalize(key);
+        if (!allowed.has(normalized)) continue;
+        held.add(normalized);
+        suppressed.add(normalized);
+      }
+    },
+    keyDown(key, { repeat = false } = {}) {
+      const normalized = normalize(key);
+      if (!allowed.has(normalized)) return false;
+      if (repeat) {
+        held.add(normalized);
+        return false;
+      }
+      if (held.has(normalized)) return false;
+      held.add(normalized);
+      return !suppressed.has(normalized);
+    },
+    keyUp(key) {
+      const normalized = normalize(key);
+      held.delete(normalized);
+      suppressed.delete(normalized);
+    },
+    isSuppressed(key) {
+      return suppressed.has(normalize(key));
+    },
+  };
+}
+
 // Colour state for buffer feedback: how the current segment is tracking.
 export function bufferQuality(rawInput, elapsedSeconds = 0) {
   const input = normalizeInput(rawInput);

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   SPELLS, editDistance, matchSpell, parseChain, evaluateBuffer,
-  manaCapAt, isUnlocked, spellByCombo, bufferQuality,
+  manaCapAt, isUnlocked, spellByCombo, bufferQuality, createCastKeyGuard,
 } from "../src/spells.js";
 
 test("spellbook has the 14 prototype spells", () => {
@@ -93,4 +93,38 @@ test("isUnlocked follows tier times", () => {
   assert.equal(isUnlocked(spellByCombo("SD"), 0), true);
   assert.equal(isUnlocked(spellByCombo("AWD"), 10), false);
   assert.equal(isUnlocked(spellByCombo("AWD"), 20), true);
+});
+
+test("cast key guard ignores movement keys already held when casting starts", () => {
+  const guard = createCastKeyGuard();
+  assert.equal(guard.keyDown("w"), true); // movement press before casting
+  guard.beginCasting(["w"]);
+  assert.equal(guard.isSuppressed("W"), true);
+  assert.equal(guard.keyDown("w", { repeat: true }), false);
+  assert.equal(guard.keyDown("w"), false); // still the same physical hold
+  guard.keyUp("w");
+  assert.equal(guard.keyDown("w"), true); // released, then freshly pressed
+});
+
+test("cast key guard allows fresh fast typing and ignores auto-repeat", () => {
+  const guard = createCastKeyGuard();
+  guard.beginCasting([]);
+  assert.equal(guard.keyDown("q"), true);
+  assert.equal(guard.keyDown("q", { repeat: true }), false);
+  assert.equal(guard.keyDown("w"), true);
+  assert.equal(guard.keyDown("e"), true);
+  guard.keyUp("q");
+  assert.equal(guard.keyDown("q"), true);
+});
+
+test("cast key guard re-suppresses held keys when casting resumes", () => {
+  const guard = createCastKeyGuard();
+  guard.keyDown("a");
+  guard.beginCasting(["a"]);
+  guard.keyUp("a");
+  assert.equal(guard.keyDown("a"), true);
+  guard.beginCasting(["a"]); // resumed while A is still held from typing/movement
+  assert.equal(guard.keyDown("a", { repeat: true }), false);
+  guard.keyUp("a");
+  assert.equal(guard.keyDown("a"), true);
 });
