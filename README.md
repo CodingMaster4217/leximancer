@@ -56,8 +56,12 @@ Loadout (sword or dagger; big or small shield) and practice mode
 
 ## Implemented
 
-- Medieval circular arena: pillars, magic barrier, spectator stands with a
-  low-poly crowd, banners, torches, distant castle towers
+- Medieval circular arena inside a full stadium: 10-tier stone seating bowl
+  with ~2,000 instanced low-poly spectators (shader bobbing), outer wall with
+  arched openings and rim columns, 8 towers with conical roofs and waving
+  flags, hanging banners, royal box, fighter entrance gates with
+  portcullises, moat ring, flickering braziers, gradient golden-hour sky,
+  distant hills and castle silhouette
 - Full casting loop: buffer with colour feedback, slow glide while casting,
   dissipation/resume, two-spell chains with a pause between casts
 - Typo system: edit-distance matching, 1/2/3+ typo tiers, exact-only short

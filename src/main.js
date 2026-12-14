@@ -30,19 +30,20 @@ renderer.shadowMap.enabled = true;
 $("game").appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x87a5c4);
-scene.fog = new THREE.Fog(0x87a5c4, 60, 160);
-const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.1, 300);
+scene.background = new THREE.Color(0xf6c98a);
+scene.fog = new THREE.Fog(0xe8c493, 95, 300);
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.1, 700);
 camera.up.set(0, 1, 0);
 camera.rotation.order = "YXZ";
 scene.add(camera);
 
-scene.add(new THREE.HemisphereLight(0xcfe4ff, 0x5a4632, 0.95));
-const sun = new THREE.DirectionalLight(0xfff2d0, 1.6);
-sun.position.set(30, 45, 20);
+scene.add(new THREE.HemisphereLight(0xffe3b8, 0x5a4632, 1.0));
+const sun = new THREE.DirectionalLight(0xffd9a0, 1.9);
+sun.position.set(-55, 42, 28);
 sun.castShadow = true;
-sun.shadow.camera.left = -40; sun.shadow.camera.right = 40;
-sun.shadow.camera.top = 40; sun.shadow.camera.bottom = -40;
+sun.shadow.camera.left = -62; sun.shadow.camera.right = 62;
+sun.shadow.camera.top = 62; sun.shadow.camera.bottom = -62;
+sun.shadow.mapSize.set(2048, 2048);
 scene.add(sun);
 
 const MAT = {
@@ -61,8 +62,36 @@ const MAT = {
 };
 
 const pillars = []; // {x, z, r}
+
+// Stadium animation registry (flames/lights flicker on CPU, crowd/banners
+// animate in vertex shaders via the shared time uniform).
+const stadiumAnim = { time: null, flames: [], lights: [], flags: [], crowdCount: 0 };
+function waveify(material) {
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uTime = stadiumAnim.time;
+    shader.vertexShader = "uniform float uTime;\n" + shader.vertexShader.replace(
+      "#include <begin_vertex>",
+      `#include <begin_vertex>
+       float waveAmt = smoothstep(-1.2, 1.2, position.x);
+       transformed.z += sin(position.x * 2.6 + position.y * 1.4 + uTime * 4.2) * 0.16 * waveAmt;
+       transformed.x += sin(uTime * 2.1 + position.y) * 0.03 * waveAmt;`);
+  };
+  return material;
+}
+function updateStadium(t) {
+  if (stadiumAnim.time) stadiumAnim.time.value = t;
+  stadiumAnim.flames.forEach((f, i) => {
+    const flick = 0.85 + Math.sin(t * 11 + i * 2.7) * 0.14 + Math.sin(t * 23 + i) * 0.08;
+    f.scale.set(flick, 0.9 + Math.sin(t * 13 + i * 1.9) * 0.22, flick);
+    f.rotation.y = t * 2 + i;
+  });
+  stadiumAnim.lights.forEach((l, i) => {
+    l.intensity = 24 + Math.sin(t * 10 + i * 3.1) * 5 + Math.sin(t * 27 + i) * 3;
+  });
+}
+
 function buildArena() {
-  const ground = new THREE.Mesh(new THREE.CircleGeometry(ARENA_R + 26, 48), MAT.grass);
+  const ground = new THREE.Mesh(new THREE.CircleGeometry(240, 48), MAT.grass);
   ground.rotation.x = -Math.PI / 2; ground.position.y = -0.02; ground.receiveShadow = true;
   scene.add(ground);
   const floor = new THREE.Mesh(new THREE.CircleGeometry(ARENA_R, 48), MAT.sand);
@@ -101,53 +130,314 @@ function buildArena() {
   barrierTop.rotation.x = Math.PI / 2; barrierTop.position.y = 12;
   scene.add(barrierTop);
 
-  // Spectator stands: stepped ring + low-poly crowd + banners + torches.
-  for (let tier = 0; tier < 3; tier++) {
-    const r = ARENA_R + 4 + tier * 3;
-    const step = new THREE.Mesh(new THREE.CylinderGeometry(r + 1.6, r + 1.6, 1.6, 48, 1, true),
-      MAT.stoneDark);
-    step.position.y = 1 + tier * 1.7;
-    scene.add(step);
-    const crowdCount = 90;
-    for (let i = 0; i < crowdCount; i++) {
-      const a = (i / crowdCount) * Math.PI * 2 + tier * 0.05;
-      const body = new THREE.Mesh(new THREE.ConeGeometry(0.42, 1.15, 6),
-        new THREE.MeshStandardMaterial({
-          color: new THREE.Color().setHSL(Math.random(), 0.45, 0.4), flatShading: true }));
-      body.position.set(Math.cos(a) * r, 2.3 + tier * 1.7 + Math.random() * 0.12, Math.sin(a) * r);
-      const head = new THREE.Mesh(new THREE.SphereGeometry(0.26, 7, 6), MAT.skin);
-      head.position.set(body.position.x, body.position.y + 0.78, body.position.z);
-      scene.add(body, head);
+  // ------------------------------------------------------------ stadium
+  // Full medieval stadium enclosing the arena, purely visual and outside
+  // the magic barrier. Instanced crowd/columns/arches keep draw calls low;
+  // crowd bobbing and banner waving run in vertex shaders (no CPU loop).
+  const stadiumTime = { value: 0 };
+  stadiumAnim.time = stadiumTime;
+
+  // Gradient golden-hour sky dome.
+  const sky = new THREE.Mesh(
+    new THREE.SphereGeometry(280, 24, 14),
+    new THREE.ShaderMaterial({
+      side: THREE.BackSide, depthWrite: false, fog: false,
+      uniforms: {
+        top: { value: new THREE.Color(0x5f8fce) },
+        horizon: { value: new THREE.Color(0xf6c98a) },
+        bottom: { value: new THREE.Color(0x8a7a5f) },
+      },
+      vertexShader: `varying vec3 vP; void main(){ vP = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+      fragmentShader: `varying vec3 vP; uniform vec3 top; uniform vec3 horizon;
+        uniform vec3 bottom;
+        void main(){ float h = normalize(vP).y;
+          vec3 c = h > 0.12 ? mix(horizon, top, smoothstep(0.12, 0.65, h))
+                            : mix(bottom, horizon, smoothstep(-0.25, 0.12, h));
+          gl_FragColor = vec4(c, 1.0); }`,
+    }));
+  scene.add(sky);
+
+  // Distant hills + castle silhouette beyond the stadium.
+  const hillMat = new THREE.MeshStandardMaterial({ color: 0x4d6b52, flatShading: true });
+  for (let i = 0; i < 14; i++) {
+    const a = (i / 14) * Math.PI * 2 + 0.22;
+    const hill = new THREE.Mesh(new THREE.ConeGeometry(rand(38, 62), rand(16, 30), 7), hillMat);
+    hill.position.set(Math.cos(a) * rand(165, 205), 0, Math.sin(a) * rand(165, 205));
+    scene.add(hill);
+  }
+  for (let i = 0; i < 5; i++) {
+    const a = 0.7 + i * 0.16;
+    const tower = new THREE.Mesh(new THREE.CylinderGeometry(5, 6.5, 34 + i * 4, 8), MAT.stoneDark);
+    tower.position.set(Math.cos(a) * 150, 17 + i * 2, Math.sin(a) * 150);
+    const roof = new THREE.Mesh(new THREE.ConeGeometry(6.8, 11, 8), MAT.banner);
+    roof.position.set(tower.position.x, 39 + i * 4, tower.position.z);
+    scene.add(tower, roof);
+  }
+
+  // Sand surround + water moat ring between barrier and stands.
+  const surround = new THREE.Mesh(new THREE.RingGeometry(ARENA_R, ARENA_R + 5.5, 64), MAT.sand);
+  surround.rotation.x = -Math.PI / 2; surround.position.y = -0.01;
+  surround.receiveShadow = true;
+  scene.add(surround);
+  const moat = new THREE.Mesh(new THREE.RingGeometry(ARENA_R + 3.4, ARENA_R + 5.2, 64),
+    new THREE.MeshStandardMaterial({ color: 0x2e6b8a, flatShading: true,
+      metalness: 0.35, roughness: 0.25 }));
+  moat.rotation.x = -Math.PI / 2; moat.position.y = 0.02;
+  scene.add(moat);
+  // Low arena wall inside the moat.
+  const lowWall = new THREE.Mesh(
+    new THREE.CylinderGeometry(ARENA_R + 3.2, ARENA_R + 3.2, 1.1, 64, 1, true), MAT.stoneDark);
+  lowWall.position.y = 0.55;
+  scene.add(lowWall);
+
+  // Tiered seating bowl: 10 stone rows with risers and wooden benches.
+  const ROWS = 10, ROW_R0 = ARENA_R + 7.5, ROW_DR = 1.95, ROW_Y0 = 1.6, ROW_DY = 1.08;
+  const benchMats = [];
+  const dummy = new THREE.Object3D();
+  for (let row = 0; row < ROWS; row++) {
+    const r = ROW_R0 + row * ROW_DR, y = ROW_Y0 + row * ROW_DY;
+    const tread = new THREE.Mesh(new THREE.RingGeometry(r - 1.05, r + 1.05, 72),
+      row % 2 ? MAT.stone : MAT.stoneDark);
+    tread.rotation.x = -Math.PI / 2; tread.position.y = y;
+    tread.receiveShadow = true;
+    const riser = new THREE.Mesh(
+      new THREE.CylinderGeometry(r - 1.05, r - 1.05, ROW_DY + 0.15, 72, 1, true), MAT.stoneDark);
+    riser.position.y = y - ROW_DY / 2;
+    scene.add(tread, riser);
+    const benches = Math.floor((Math.PI * 2 * r) / 4.4);
+    for (let i = 0; i < benches; i++) {
+      const a = (i / benches) * Math.PI * 2;
+      dummy.position.set(Math.cos(a) * r, y + 0.28, Math.sin(a) * r);
+      dummy.rotation.set(0, -a - Math.PI / 2, 0);
+      dummy.updateMatrix();
+      benchMats.push(dummy.matrix.clone());
     }
   }
+  const benchMesh = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(4.1, 0.18, 0.85), MAT.wood, benchMats.length);
+  benchMats.forEach((m, i) => benchMesh.setMatrixAt(i, m));
+  scene.add(benchMesh);
+
+  // Crowd: instanced low-poly bodies + heads, varied colours, shader bob.
+  // Gaps left at the two fighter gates (north/south) and the royal box.
+  const crowdSpots = [];
+  for (let row = 0; row < ROWS; row++) {
+    const r = ROW_R0 + row * ROW_DR, y = ROW_Y0 + row * ROW_DY;
+    const count = Math.floor((Math.PI * 2 * r) / 1.18);
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2 + row * 0.037;
+      const deg = ((a * 180 / Math.PI) % 360 + 360) % 360;
+      const nearGate = Math.min(Math.abs(deg - 90), Math.abs(deg - 270)) < 4.5;
+      const nearRoyal = Math.abs(deg - 270) < 13 && row >= 3 && row <= 7;
+      if (nearGate || nearRoyal || Math.random() < 0.14) continue;
+      crowdSpots.push({ x: Math.cos(a) * r, y: y + 0.85, z: Math.sin(a) * r, a });
+    }
+  }
+  const bobify = (material, amp) => {
+    material.onBeforeCompile = (shader) => {
+      shader.uniforms.uTime = stadiumTime;
+      shader.vertexShader = "uniform float uTime;\n" + shader.vertexShader.replace(
+        "#include <begin_vertex>",
+        `#include <begin_vertex>
+         #ifdef USE_INSTANCING
+           float phase = instanceMatrix[3][0] * 1.7 + instanceMatrix[3][2] * 2.3;
+           transformed.y += abs(sin(uTime * 2.6 + phase)) * ${amp.toFixed(3)};
+         #endif`);
+    };
+    return material;
+  };
+  const crowdBodies = new THREE.InstancedMesh(
+    new THREE.ConeGeometry(0.44, 1.2, 6),
+    bobify(new THREE.MeshStandardMaterial({ flatShading: true }), 0.14),
+    crowdSpots.length);
+  const crowdHeads = new THREE.InstancedMesh(
+    new THREE.SphereGeometry(0.27, 7, 6),
+    bobify(new THREE.MeshStandardMaterial({ flatShading: true }), 0.14),
+    crowdSpots.length);
+  const palette = [0x8e2f3c, 0x2f4a8e, 0x3f6b3a, 0x8a6d3b, 0x5b3a7a, 0xa85b2a,
+    0x707a84, 0xc2b280, 0x7a2e4d, 0x2e6b6b];
+  const tmpColor = new THREE.Color();
+  crowdSpots.forEach((s, i) => {
+    dummy.position.set(s.x, s.y, s.z);
+    dummy.rotation.set(0, -s.a - Math.PI / 2, 0);
+    dummy.scale.setScalar(rand(0.88, 1.08));
+    dummy.updateMatrix();
+    crowdBodies.setMatrixAt(i, dummy.matrix);
+    crowdBodies.setColorAt(i, tmpColor.setHex(palette[i % palette.length])
+      .offsetHSL(rand(-0.03, 0.03), 0, rand(-0.07, 0.07)));
+    dummy.position.y = s.y + 0.82 * dummy.scale.y;
+    dummy.updateMatrix();
+    crowdHeads.setMatrixAt(i, dummy.matrix);
+    crowdHeads.setColorAt(i, tmpColor.setHSL(0.07, rand(0.3, 0.55), rand(0.45, 0.72)));
+  });
+  dummy.scale.setScalar(1);
+  scene.add(crowdBodies, crowdHeads);
+  stadiumAnim.crowdCount = crowdSpots.length;
+
+  // Outer stone wall with arched openings, rim columns and arches.
+  const WALL_R = ROW_R0 + ROWS * ROW_DR + 3.2; // ~58
+  const wall = new THREE.Mesh(
+    new THREE.CylinderGeometry(WALL_R, WALL_R, 19, 72, 1, true),
+    new THREE.MeshStandardMaterial({ color: 0x8d8171, flatShading: true,
+      side: THREE.DoubleSide }));
+  wall.position.y = 9.5;
+  scene.add(wall);
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(WALL_R, 0.55, 6, 72), MAT.stoneDark);
+  rim.rotation.x = Math.PI / 2; rim.position.y = 19;
+  scene.add(rim);
+  const BAYS = 36;
+  const archDark = new THREE.InstancedMesh(
+    new THREE.PlaneGeometry(3.4, 7.5),
+    new THREE.MeshBasicMaterial({ color: 0x241d16, side: THREE.DoubleSide }), BAYS);
+  const archTop = new THREE.InstancedMesh(
+    new THREE.TorusGeometry(1.85, 0.34, 6, 12, Math.PI), MAT.stoneDark, BAYS);
+  const rimCols = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.42, 0.5, 4.6, 7), MAT.stone, BAYS);
+  for (let i = 0; i < BAYS; i++) {
+    const a = (i / BAYS) * Math.PI * 2;
+    const x = Math.cos(a) * (WALL_R - 0.25), z = Math.sin(a) * (WALL_R - 0.25);
+    dummy.position.set(x, 13.6, z);
+    dummy.rotation.set(0, -a - Math.PI / 2, 0);
+    dummy.updateMatrix();
+    archDark.setMatrixAt(i, dummy.matrix);
+    dummy.position.y = 17.35;
+    dummy.updateMatrix();
+    archTop.setMatrixAt(i, dummy.matrix);
+    const ca = a + Math.PI / BAYS;
+    dummy.position.set(Math.cos(ca) * (WALL_R - 0.4), 16.7, Math.sin(ca) * (WALL_R - 0.4));
+    dummy.rotation.set(0, 0, 0);
+    dummy.updateMatrix();
+    rimCols.setMatrixAt(i, dummy.matrix);
+  }
+  scene.add(archDark, archTop, rimCols);
+
+  // Towers at intervals around the rim, conical roofs, lit windows, flags.
+  const flagMats = [MAT.banner, MAT.banner2];
   for (let i = 0; i < 8; i++) {
-    const a = (i / 8) * Math.PI * 2;
-    const x = Math.cos(a) * (ARENA_R + 2.2), z = Math.sin(a) * (ARENA_R + 2.2);
-    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 6.5, 6), MAT.wood);
-    pole.position.set(x, 3.25, z);
-    const cloth = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 2.6),
-      i % 2 ? MAT.banner : MAT.banner2);
-    cloth.position.set(x, 4.6, z);
-    cloth.lookAt(0, 4.6, 0);
-    const flame = new THREE.Mesh(new THREE.ConeGeometry(0.32, 0.9, 7),
-      new THREE.MeshBasicMaterial({ color: 0xffa63b }));
-    flame.position.set(x, 6.9, z);
-    scene.add(pole, cloth, flame);
-    if (i % 2 === 0) {
-      const light = new THREE.PointLight(0xff9a3b, 12, 22);
-      light.position.set(x, 7, z);
+    const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+    const x = Math.cos(a) * WALL_R, z = Math.sin(a) * WALL_R;
+    const tower = new THREE.Mesh(new THREE.CylinderGeometry(3.4, 4.1, 27, 9), MAT.stone);
+    tower.position.set(x, 13.5, z);
+    const collar = new THREE.Mesh(new THREE.CylinderGeometry(3.9, 3.9, 1.1, 9), MAT.stoneDark);
+    collar.position.set(x, 26.4, z);
+    const roof = new THREE.Mesh(new THREE.ConeGeometry(4.6, 7.5, 9), MAT.banner);
+    roof.position.set(x, 30.6, z);
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 3.4, 5), MAT.wood);
+    pole.position.set(x, 35.6, z);
+    const flag = new THREE.Mesh(new THREE.PlaneGeometry(2.1, 0.95, 8, 1),
+      waveify(flagMats[i % 2].clone()));
+    flag.position.set(x + Math.cos(a + Math.PI / 2) * 1.05, 36.6,
+      z + Math.sin(a + Math.PI / 2) * 1.05);
+    flag.rotation.y = -a;
+    stadiumAnim.flags.push(flag);
+    scene.add(tower, collar, roof, pole, flag);
+    for (let w = 0; w < 3; w++) {
+      const win = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.3),
+        new THREE.MeshBasicMaterial({ color: 0xffc46b }));
+      const wa = a + Math.PI; // face the arena
+      win.position.set(x + Math.cos(wa) * 3.55, 15 + w * 4.2, z + Math.sin(wa) * 3.55);
+      win.lookAt(0, 15 + w * 4.2, 0);
+      scene.add(win);
+    }
+  }
+
+  // Hanging banners between arches, waving in the vertex shader.
+  for (let i = 0; i < 18; i++) {
+    const a = (i / 18) * Math.PI * 2 + Math.PI / 18;
+    const cloth = new THREE.Mesh(new THREE.PlaneGeometry(2.3, 4.6, 6, 8),
+      waveify(flagMats[i % 2].clone()));
+    cloth.position.set(Math.cos(a) * (WALL_R - 1.1), 13.4, Math.sin(a) * (WALL_R - 1.1));
+    cloth.lookAt(0, 13.4, 0);
+    const crest = new THREE.Mesh(new THREE.CircleGeometry(0.62, 8), MAT.gold);
+    crest.position.set(Math.cos(a) * (WALL_R - 1.45), 14.3, Math.sin(a) * (WALL_R - 1.45));
+    crest.lookAt(0, 14.3, 0);
+    stadiumAnim.flags.push(cloth);
+    scene.add(cloth, crest);
+  }
+
+  // Royal box: canopied viewing platform behind the bot (north, -z).
+  {
+    const box = new THREE.Group();
+    const platform = new THREE.Mesh(new THREE.BoxGeometry(13, 1, 6), MAT.stoneDark);
+    platform.position.y = 6.2;
+    const back = new THREE.Mesh(new THREE.BoxGeometry(13, 6.5, 0.7), MAT.wood);
+    back.position.set(0, 9.6, -2.8);
+    const canopy = new THREE.Mesh(new THREE.ConeGeometry(8.6, 3.2, 4), MAT.banner);
+    canopy.position.y = 14.6; canopy.rotation.y = Math.PI / 4;
+    canopy.scale.set(1, 1, 0.55);
+    box.add(platform, back, canopy);
+    for (const sx of [-6, 6]) {
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.36, 6.8, 7), MAT.gold);
+      post.position.set(sx, 9.8, 2.5);
+      box.add(post);
+    }
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(13, 0.85, 0.3), MAT.gold);
+    rail.position.set(0, 7.1, 2.9);
+    box.add(rail);
+    for (let i = 0; i < 5; i++) {
+      const noble = new THREE.Mesh(new THREE.ConeGeometry(0.52, 1.5, 7),
+        i === 2 ? MAT.gold : (i % 2 ? MAT.banner : MAT.banner2));
+      noble.position.set(-4.4 + i * 2.2, 7.5, 0.6);
+      const head = new THREE.Mesh(new THREE.SphereGeometry(0.32, 8, 7), MAT.skin);
+      head.position.set(noble.position.x, 8.55, 0.6);
+      box.add(noble, head);
+    }
+    box.position.set(0, 0, -(ROW_R0 + 4.5 * ROW_DR));
+    scene.add(box);
+  }
+
+  // Fighter entrance gates (north/south, behind each spawn).
+  for (const s of [1, -1]) {
+    const gate = new THREE.Group();
+    const dark = new THREE.Mesh(new THREE.PlaneGeometry(5.2, 6.4),
+      new THREE.MeshBasicMaterial({ color: 0x1c1610 }));
+    dark.position.y = 3.2;
+    const arch = new THREE.Mesh(new THREE.TorusGeometry(2.75, 0.5, 7, 14, Math.PI), MAT.stoneDark);
+    arch.position.y = 6.4;
+    gate.add(dark, arch);
+    for (let b = 0; b < 7; b++) { // portcullis bars
+      const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 6.2, 5), MAT.iron);
+      bar.position.set(-2.1 + b * 0.7, 3.1, 0.18);
+      gate.add(bar);
+    }
+    for (const sx of [-3.4, 3.4]) {
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.68, 7.6, 8), MAT.stone);
+      post.position.set(sx, 3.8, 0.2);
+      gate.add(post);
+    }
+    gate.position.set(0, 0, s * (ARENA_R + 6.4));
+    if (s < 0) gate.rotation.y = Math.PI;
+    scene.add(gate);
+  }
+
+  // Braziers around the arena ring: flickering flames, few real lights.
+  const BRAZIERS = 16;
+  const bowlMesh = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.85, 0.4, 0.7, 8), MAT.iron, BRAZIERS);
+  const standMesh = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.16, 0.3, 2.6, 6), MAT.stoneDark, BRAZIERS);
+  const flameGeo = new THREE.ConeGeometry(0.55, 1.7, 8);
+  const flameMat = new THREE.MeshBasicMaterial({ color: 0xffa63b, transparent: true, opacity: 0.9 });
+  for (let i = 0; i < BRAZIERS; i++) {
+    const a = (i / BRAZIERS) * Math.PI * 2 + Math.PI / BRAZIERS;
+    const x = Math.cos(a) * (ARENA_R + 2.1), z = Math.sin(a) * (ARENA_R + 2.1);
+    dummy.position.set(x, 1.3, z); dummy.rotation.set(0, 0, 0); dummy.updateMatrix();
+    standMesh.setMatrixAt(i, dummy.matrix);
+    dummy.position.y = 2.85; dummy.updateMatrix();
+    bowlMesh.setMatrixAt(i, dummy.matrix);
+    const flame = new THREE.Mesh(flameGeo, flameMat);
+    flame.position.set(x, 3.9, z);
+    stadiumAnim.flames.push(flame);
+    scene.add(flame);
+    if (i % 4 === 0) {
+      const light = new THREE.PointLight(0xff9a3b, 26, 30, 1.6);
+      light.position.set(x, 4.4, z);
+      stadiumAnim.lights.push(light);
       scene.add(light);
     }
   }
-  // Distant castle towers.
-  for (let i = 0; i < 6; i++) {
-    const a = (i / 6) * Math.PI * 2 + 0.4;
-    const tower = new THREE.Mesh(new THREE.CylinderGeometry(4, 5, 26, 8), MAT.stone);
-    tower.position.set(Math.cos(a) * 85, 13, Math.sin(a) * 85);
-    const roof = new THREE.Mesh(new THREE.ConeGeometry(5.4, 8, 8), MAT.banner);
-    roof.position.set(tower.position.x, 30, tower.position.z);
-    scene.add(tower, roof);
-  }
+  scene.add(bowlMesh, standMesh);
 }
 buildArena();
 
@@ -1721,8 +2011,8 @@ function frame() {
     }
     // Slow orbit of the arena behind the menu.
     const a = t * 0.07;
-    camera.position.set(Math.cos(a) * 34, 15, Math.sin(a) * 34);
-    camera.lookAt(0, 2, 0);
+    camera.position.set(Math.cos(a) * 47, 25, Math.sin(a) * 47);
+    camera.lookAt(0, 3, 0);
     botGroup.position.set(0, 0, -17);
     botGroup.rotation.y = Math.PI;
   }
@@ -1732,6 +2022,7 @@ function frame() {
     updateGroundCircle();
     updateHud();
   }
+  updateStadium(t);
   renderer.render(scene, camera);
 }
 
