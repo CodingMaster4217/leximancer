@@ -27,7 +27,9 @@ node --test tests/*.test.mjs
 ```
 
 `src/spells.js` is pure logic (spell data, edit-distance matching, chains,
-unlocks, mana ladder) and is covered by `tests/spells.test.mjs`.
+unlocks, mana ladder) and `src/collision.js` holds the pure pillar-collision
+helpers (push-out, segment blocking, dash/teleport clamping); both are
+covered by the tests in `tests/`.
 
 ## Controls
 
@@ -74,6 +76,19 @@ Loadout (sword or dagger; big or small shield) and practice mode
 - Best of three, 3:00 rounds (higher HP wins on timeout, tie replays),
   rematch, practice mode, HUD (HP/MP/stamina/stance/buffer/timer/score),
   unlock announcements, right-side spell list shown by default (B toggles it)
+- Spell animations (greybox particles/effects, capped and cleaned up each
+  round): glowing typed letters orbit while casting (bot shows motes only),
+  cast-release flash, Quickstep/Blink ghost trails, Haste aura and wind
+  streaks, Barrier shell, Empower ring, Pulse shockwave, Disrupt shatter
+  sparks, Fireball fire trail and explosion, Frostbite ice shards, Earthwall
+  rising with dust, Delayed Casting floating rune marker, Meteor falling
+  streak and impact shockwave, Void Lance glowing beam, Dragon's Wrath flame
+  cone particles, power-shot charge glow and trail
+- Arena pillars are solid: fighters slide around them, Blink/Quickstep stop
+  at the pillar face instead of passing through, projectiles and Void Lance
+  are blocked, and Pulse/Disrupt/Dragon's Wrath/area damage/melee do not hit
+  through a pillar (area spells check centre-to-fighter line of sight, so a
+  pillar at the edge of a blast may still shield someone behind it)
 - Player hit feedback: red edge vignette plus a directional arc toward the
   damage source; backfire/backlash uses a violet self-hit cue, while a hit
   fully blocked or absorbed by Barrier gets only a subtle gold cue
@@ -85,7 +100,8 @@ Loadout (sword or dagger; big or small shield) and practice mode
 - Bot aim is approximate (it aims at your position with a fixed error);
   bot does not chain spells, use Delayed Casting, or pre-empt unlocks
 - Earthwall collision is a simple circle push-out, not true wall geometry;
-  projectiles test walls by distance, not shape
+  projectiles test walls by distance, not shape. Pillar collision is a
+  vertical cylinder, so the square pillar caps/bases are approximated
 - Dragon's Wrath cone damage ticks use the cast-time direction, not tracking
 - No PvP/netcode, progression, extra arenas, or spectator reactions
 - Pause restarts the match on resume (Esc exits pointer lock)

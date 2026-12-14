@@ -5,6 +5,9 @@ import {
   SPELLS, spellByCombo, matchSpell, evaluateBuffer, bufferQuality,
   manaCapAt, isUnlocked, unlockTimeForTier, createCastKeyGuard,
 } from "./spells.js";
+import {
+  pushOutOfCircles, segmentBlockedByCircles, lineOfSightBlocked, clampDash,
+} from "./collision.js";
 
 const $ = (id) => document.getElementById(id);
 const ARENA_R = 28;
@@ -250,31 +253,169 @@ const playerCircle = makeCircle(0xffd97a);
 const botCircle = makeCircle(0xff5a4d);
 
 // Transient effects: projectiles, areas, walls, beams, particles.
+// Particle counts are capped and geometries/materials disposed on removal so
+// spell animation stays cheap and never leaks across rounds.
 const projectiles = []; // {mesh, vel, owner, dmg, splash, kind}
 const areas = [];       // {at, pos, radius, dmg, owner, kind, scale}
-const walls = [];       // {mesh, hp, until, pos, r}
-const effects = [];     // {mesh, until, grow}
+const walls = [];       // {mesh, hp, until, pos, r, bornAt}
+const effects = [];     // {mesh, until, grow, vels, fade, spin, vel, update}
 const delayedCasts = []; // {at, owner, spell, damageScale, aimErrorDeg}
+const MAX_PARTICLES = 2600;
 
-function spawnParticles(pos, color, count = 26, speed = 5, life = 0.7, size = 0.09) {
+const SPELL_COLORS = {
+  dash: 0xaad4ff, haste: 0x7dff8a, barrier: 0x7ab8ff, empower: 0xffd97a,
+  pulse: 0xc9a0ff, blink: 0xc9a0ff, disrupt: 0xffd97a, delayed: 0x9a8fb0,
+  fireball: 0xff7a2e, frostbite: 0xaad4ff, earthwall: 0xc9a878,
+  meteor: 0xff7a2e, voidlance: 0xb46bff, dragon: 0xff6a2e,
+};
+
+function activeParticleCount() {
+  let n = 0;
+  for (const e of effects) if (e.vels) n += e.vels.length;
+  return n;
+}
+function spawnParticles(pos, color, count = 26, speed = 5, life = 0.7, size = 0.09, opts = {}) {
+  count = Math.min(count, MAX_PARTICLES - activeParticleCount());
+  if (count <= 0) return;
   const geo = new THREE.BufferGeometry();
   const positions = new Float32Array(count * 3);
   const vels = [];
   for (let i = 0; i < count; i++) {
-    positions.set([pos.x, pos.y, pos.z], i * 3);
-    vels.push(new THREE.Vector3(rand(-1, 1), rand(-0.4, 1.2), rand(-1, 1))
-      .normalize().multiplyScalar(rand(speed * 0.4, speed)));
+    positions.set([pos.x + rand(-1, 1) * (opts.spread || 0),
+      pos.y + rand(-1, 1) * (opts.spread || 0),
+      pos.z + rand(-1, 1) * (opts.spread || 0)], i * 3);
+    const v = opts.dir
+      ? opts.dir.clone().add(new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1))
+          .multiplyScalar(opts.cone ?? 0.45)).normalize()
+      : new THREE.Vector3(rand(-1, 1), rand(opts.minY ?? -0.4, opts.maxY ?? 1.2), rand(-1, 1)).normalize();
+    vels.push(v.multiplyScalar(rand(speed * 0.4, speed)));
   }
   geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
   const points = new THREE.Points(geo, new THREE.PointsMaterial({
-    color, size, transparent: true, opacity: 0.95 }));
+    color, size, transparent: true, opacity: 0.95, depthWrite: false }));
+  points.userData.baseOpacity = 0.95;
   scene.add(points);
-  effects.push({ mesh: points, until: now() + life, vels, gravity: -6 });
+  effects.push({ mesh: points, start: now(), until: now() + life, vels,
+    gravity: opts.gravity ?? -6, fade: true });
 }
-function flashMesh(mesh, seconds, grow = 0) {
+function flashMesh(mesh, seconds, grow = 0, opts = {}) {
   scene.add(mesh);
-  effects.push({ mesh, until: now() + seconds, grow });
+  if (opts.fade !== false) {
+    mesh.traverse((o) => {
+      if (o.material) {
+        o.material = o.material.clone();
+        o.material.transparent = true;
+        o.userData.baseOpacity = o.material.opacity ?? 1;
+      }
+    });
+  }
+  effects.push({ mesh, start: now(), until: now() + seconds, grow,
+    fade: opts.fade !== false, spin: opts.spin || null, vel: opts.vel || null,
+    scaleTo: opts.scaleTo ?? null, update: opts.update || null });
+  return mesh;
 }
+function disposeEffect(e) {
+  scene.remove(e.mesh);
+  e.mesh.traverse?.((o) => {
+    o.geometry?.dispose?.();
+    if (o.material && !o.userData.sharedMaterial) o.material.dispose?.();
+  });
+}
+// Expanding flat ring (shockwaves, cast flashes, impacts).
+function spawnRing(pos, color, maxRadius = 3, seconds = 0.45, y = null) {
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(1, 0.05, 8, 40),
+    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9, depthWrite: false }));
+  ring.rotation.x = Math.PI / 2;
+  ring.position.copy(pos);
+  if (y !== null) ring.position.y = y;
+  ring.scale.setScalar(0.2);
+  return flashMesh(ring, seconds, 0, { scaleTo: maxRadius });
+}
+function spawnBurst(pos, color, count = 24, speed = 5, life = 0.6, size = 0.11) {
+  spawnParticles(pos, color, count, speed, life, size);
+  spawnRing(pos, color, 1.6, Math.min(0.4, life));
+}
+
+// --- persistent fighter FX: casting runes, auras, delayed marker ---
+const letterTextures = {};
+for (const ch of "QWEASD") {
+  const c = document.createElement("canvas");
+  c.width = c.height = 96;
+  const g = c.getContext("2d");
+  g.font = "bold 64px Georgia, serif";
+  g.textAlign = "center"; g.textBaseline = "middle";
+  g.shadowColor = "#ffd97a"; g.shadowBlur = 14;
+  g.fillStyle = "#ffe9b0";
+  g.fillText(ch, 48, 52);
+  letterTextures[ch] = new THREE.CanvasTexture(c);
+}
+const moteGeo = new THREE.OctahedronGeometry(0.055);
+function makeFighterFx(isBot) {
+  const color = isBot ? 0xff9a7a : 0xffd97a;
+  const cast = new THREE.Group();
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.55, 0.02, 8, 36),
+    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.85, depthWrite: false }));
+  ring.rotation.x = Math.PI / 2.6;
+  cast.add(ring);
+  const motes = [];
+  for (let i = 0; i < 10; i++) {
+    const m = new THREE.Mesh(moteGeo,
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95 }));
+    m.userData.sharedMaterial = false;
+    cast.add(m); motes.push(m);
+  }
+  const letters = [];
+  if (!isBot) {
+    for (let i = 0; i < 10; i++) {
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: letterTextures.Q, transparent: true, depthWrite: false }));
+      sp.scale.setScalar(0.24);
+      cast.add(sp); letters.push(sp);
+    }
+  }
+  cast.visible = false;
+  scene.add(cast);
+
+  const hasteRing = new THREE.Mesh(new THREE.TorusGeometry(0.85, 0.045, 8, 32),
+    new THREE.MeshBasicMaterial({ color: 0x7dff8a, transparent: true, opacity: 0.75, depthWrite: false }));
+  hasteRing.rotation.x = Math.PI / 2; hasteRing.visible = false;
+  scene.add(hasteRing);
+
+  const barrierShell = new THREE.Mesh(new THREE.SphereGeometry(1.15, 18, 12),
+    new THREE.MeshBasicMaterial({ color: 0x7ab8ff, transparent: true, opacity: 0.16,
+      side: isBot ? THREE.FrontSide : THREE.BackSide, depthWrite: false }));
+  barrierShell.visible = false;
+  scene.add(barrierShell);
+
+  const empowerRing = new THREE.Mesh(new THREE.TorusGeometry(0.7, 0.04, 8, 32),
+    new THREE.MeshBasicMaterial({ color: 0xffd97a, transparent: true, opacity: 0.9, depthWrite: false }));
+  empowerRing.rotation.x = Math.PI / 2; empowerRing.visible = false;
+  scene.add(empowerRing);
+
+  const delayedMarker = new THREE.Group();
+  const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.22),
+    new THREE.MeshBasicMaterial({ color: 0xb46bff, transparent: true, opacity: 0.95 }));
+  const orbit = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.025, 8, 28),
+    new THREE.MeshBasicMaterial({ color: 0x9a8fb0, transparent: true, opacity: 0.9, depthWrite: false }));
+  orbit.rotation.x = Math.PI / 2.4;
+  delayedMarker.add(gem, orbit);
+  delayedMarker.visible = false;
+  scene.add(delayedMarker);
+
+  return { cast, ring, motes, letters, hasteRing, barrierShell, empowerRing,
+    delayedMarker, gem, orbit, trailAt: 0 };
+}
+const playerFx = makeFighterFx(false);
+const botFx = makeFighterFx(true);
+const fxOf = (f) => (f === player ? playerFx : botFx);
+
+// Power-shot charge glow in camera space, at the wand tip.
+const chargeGlow = new THREE.Mesh(new THREE.SphereGeometry(0.09, 12, 10),
+  new THREE.MeshBasicMaterial({ color: 0xaad4ff, transparent: true, opacity: 0.9, depthWrite: false }));
+chargeGlow.position.set(0.42, -0.18, -0.95);
+chargeGlow.visible = false;
+camera.add(chargeGlow);
+
 function now() { return performance.now() / 1000; }
 function roundElapsed() { return game.state === "fighting" ? game.roundTime : 0; }
 
@@ -414,6 +555,12 @@ function applyAimError(dir, deg) {
   return dir.clone().applyAxisAngle(axis, THREE.MathUtils.degToRad(deg * rand(0.5, 1)));
 }
 
+const BODY_R = 0.45;
+function losBlocked(a, b) { return lineOfSightBlocked(a, b, pillars, 0); }
+function pillarHitPoint(a, b, radius = 0) {
+  return segmentBlockedByCircles(a, b, pillars, radius);
+}
+
 function castSpell(f, spell, damageScale = 1, aimErrorDeg = 0) {
   const t = now();
   const eye = eyePos(f);
@@ -422,100 +569,181 @@ function castSpell(f, spell, damageScale = 1, aimErrorDeg = 0) {
   const empowerMult = f.empowered && spell.effect !== "empower" ? 1.5 : 1;
   if (empowerMult > 1) f.empowered = false;
   const dmg = (base) => base * damageScale * empowerMult;
+  const color = SPELL_COLORS[spell.effect] ?? 0xffd97a;
+  // Cast-release flash at the caster's hand/eye, readable for bot casts too.
+  spawnBurst(eye.clone().add(dir.clone().multiplyScalar(0.7)), color, 14, 3, 0.35, 0.09);
 
   switch (spell.effect) {
-    case "dash": {
+    case "dash": case "blink": {
+      const isBlink = spell.effect === "blink";
       const flat = facingDir(f); flat.y = 0; flat.normalize();
-      f.pos.add(flat.multiplyScalar(4.5));
-      spawnParticles(eye, 0xaad4ff, 18, 3, 0.4);
-      break;
-    }
-    case "haste": f.hasteUntil = t + 4; spawnParticles(eye, 0x7dff8a, 18, 3, 0.5); break;
-    case "barrier":
-      f.barrierHp = 25; f.barrierUntil = t + 4;
-      spawnParticles(eye, 0x7ab8ff, 22, 3, 0.6); break;
-    case "empower": f.empowered = true; spawnParticles(eye, 0xffd97a, 18, 3, 0.5); break;
-    case "pulse": {
-      const ringMesh = new THREE.Mesh(new THREE.TorusGeometry(2.6, 0.14, 8, 32),
-        new THREE.MeshBasicMaterial({ color: 0xc9a0ff, transparent: true, opacity: 0.85 }));
-      ringMesh.rotation.x = Math.PI / 2;
-      ringMesh.position.copy(f.pos).y = 1;
-      flashMesh(ringMesh, 0.35, 2.2);
-      if (foe.pos.distanceTo(f.pos) < 3.4) {
-        applyDamage(foe, dmg(8), f.pos, f);
-        const push = foe.pos.clone().sub(f.pos).setY(0).normalize().multiplyScalar(3.2);
-        foe.pos.add(push);
+      const from = f.pos.clone();
+      const { end } = clampDash(f.pos, flat, isBlink ? 7 : 4.5, BODY_R, pillars);
+      f.pos.x = end.x; f.pos.z = end.z;
+      // Ghost trail along the travelled path + bursts at both ends.
+      const steps = Math.max(2, Math.round(from.distanceTo(f.pos) / 0.8));
+      for (let i = 0; i <= steps; i++) {
+        const pos = from.clone().lerp(f.pos, i / steps).setY(1);
+        const ghost = new THREE.Mesh(new THREE.ConeGeometry(0.5, 1.7, 8),
+          new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.32, depthWrite: false }));
+        ghost.position.copy(pos);
+        flashMesh(ghost, 0.4 + i * 0.03);
+        spawnParticles(pos, color, 3, 1.6, 0.45, 0.08, { gravity: 0 });
+      }
+      spawnBurst(from.clone().setY(1.2), color, 18, 3.5, 0.45);
+      spawnBurst(f.pos.clone().setY(1.2), color, 22, 4, 0.5);
+      if (!isBlink) { // Quickstep speed lines behind the dash
+        spawnParticles(f.pos.clone().setY(1.2), color, 16, 6, 0.35, 0.07,
+          { dir: flat.clone().negate(), cone: 0.25, gravity: 0 });
       }
       break;
     }
-    case "blink": {
-      const flat = facingDir(f); flat.y = 0; flat.normalize();
-      f.pos.add(flat.multiplyScalar(7));
-      spawnParticles(eye, 0xc9a0ff, 24, 4, 0.5);
+    case "haste":
+      f.hasteUntil = t + 4;
+      spawnRing(f.pos, color, 1.8, 0.5, 0.25);
+      spawnParticles(eye, color, 20, 3, 0.6, 0.09, { gravity: 2 });
+      break;
+    case "barrier":
+      f.barrierHp = 25; f.barrierUntil = t + 4;
+      spawnRing(f.pos, color, 1.6, 0.5, 0.9);
+      spawnParticles(eye, color, 22, 3, 0.6, 0.09, { gravity: 0 });
+      break;
+    case "empower":
+      f.empowered = true;
+      spawnRing(f.pos, color, 1.4, 0.5, 1.1);
+      spawnParticles(eye, color, 20, 2.5, 0.7, 0.1, { gravity: 3 });
+      break;
+    case "pulse": {
+      const ringMesh = new THREE.Mesh(new THREE.TorusGeometry(1, 0.13, 8, 36),
+        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9, depthWrite: false }));
+      ringMesh.rotation.x = Math.PI / 2;
+      ringMesh.position.copy(f.pos).y = 1;
+      ringMesh.scale.setScalar(0.4);
+      flashMesh(ringMesh, 0.4, 0, { scaleTo: 3.6 });
+      spawnParticles(f.pos.clone().setY(1), color, 30, 7, 0.45, 0.1, { gravity: 0, minY: -0.2, maxY: 0.2 });
+      if (foe.pos.distanceTo(f.pos) < 3.4 && !losBlocked(f.pos, foe.pos)) {
+        applyDamage(foe, dmg(8), f.pos, f);
+        const pushDir = foe.pos.clone().sub(f.pos).setY(0).normalize();
+        const { end } = clampDash(foe.pos, pushDir, 1.8, BODY_R, pillars);
+        foe.pos.x = end.x; foe.pos.z = end.z;
+      }
       break;
     }
     case "disrupt": {
-      // Hits if the foe is casting (or always, briefly silencing them).
+      const hit = pillarHitPoint(f.pos, foe.pos);
+      if (hit) { // pillar eats the interrupt
+        spawnBurst(new THREE.Vector3(hit.point.x, 1.5, hit.point.z), color, 18, 4, 0.45);
+        if (f === player) message("Disrupt blocked by a pillar.", 1.4);
+        break;
+      }
       const wasCasting = foe.casting || (foe.isBot && foe.pendingSpell);
       foe.disruptedUntil = t + 1.5;
       foe.buffer = ""; foe.casting = false;
       if (foe.isBot) foe.pendingSpell = null;
-      if (wasCasting) foe.delayedFlag = false; // Disrupt stops a delayed cast being cast
-      spawnParticles(eyePos(foe), 0xffd97a, 20, 4, 0.5);
+      if (wasCasting) foe.delayedFlag = false;
+      // Shatter sparks around the target's head/hands.
+      for (let i = 0; i < 8; i++) {
+        const shard = new THREE.Mesh(new THREE.TetrahedronGeometry(0.11),
+          new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95 }));
+        shard.position.copy(eyePos(foe));
+        flashMesh(shard, 0.55, 0, {
+          vel: new THREE.Vector3(rand(-2.4, 2.4), rand(0.5, 3), rand(-2.4, 2.4)),
+          spin: new THREE.Vector3(rand(-9, 9), rand(-9, 9), rand(-9, 9)) });
+      }
+      spawnBurst(eyePos(foe), color, 22, 4.5, 0.5);
       if (f === player) message(wasCasting ? "Disrupted their casting!" : "Disrupt cast.", 1.6);
       break;
     }
     case "delayed":
       f.delayedFlag = true;
-      spawnParticles(eye, 0x9a8fb0, 16, 2.5, 0.6);
+      spawnRing(f.pos, color, 1.3, 0.6, 2.2);
+      spawnParticles(eye.clone().setY(2.3), color, 18, 2, 0.8, 0.09, { gravity: 0 });
       if (f === player) message("Delayed Casting armed — next spell fires in 5s.", 2);
       break;
     case "fireball": {
-      const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.32, 10, 8),
-        new THREE.MeshBasicMaterial({ color: 0xff7a2e }));
+      const mesh = new THREE.Group();
+      const core = new THREE.Mesh(new THREE.SphereGeometry(0.3, 12, 10),
+        new THREE.MeshBasicMaterial({ color: 0xffa63b }));
+      const shell = new THREE.Mesh(new THREE.SphereGeometry(0.46, 12, 10),
+        new THREE.MeshBasicMaterial({ color: 0xff5a1e, transparent: true, opacity: 0.4, depthWrite: false }));
+      mesh.add(core, shell);
       mesh.position.copy(eye).add(dir.clone().multiplyScalar(0.8));
       scene.add(mesh);
       projectiles.push({ mesh, vel: dir.multiplyScalar(26), owner: f,
-        dmg: dmg(18), splash: dmg(10), kind: "fireball" });
+        dmg: dmg(18), splash: dmg(10), kind: "fireball", spin: 9 });
       break;
     }
     case "frostbite": case "meteor": {
       const isMeteor = spell.effect === "meteor";
       const pos = aimPoint(f);
-      // Typo aim error shifts the area.
       if (aimErrorDeg) {
         pos.x += rand(-1, 1) * aimErrorDeg * 0.55;
         pos.z += rand(-1, 1) * aimErrorDeg * 0.55;
       }
-      areas.push({ at: t + (isMeteor ? 0.9 : 0.35), pos, radius: isMeteor ? 5 : 3.6,
+      const delay = isMeteor ? 0.9 : 0.35;
+      areas.push({ at: t + delay, pos, radius: isMeteor ? 5 : 3.6,
         dmg: dmg(isMeteor ? 35 : 12), owner: f, kind: spell.effect });
+      if (isMeteor) {
+        // Falling fiery streak over the (visible) target circle.
+        const rock = new THREE.Group();
+        rock.add(new THREE.Mesh(new THREE.IcosahedronGeometry(0.55, 0),
+          new THREE.MeshBasicMaterial({ color: 0xff7a2e })));
+        const glow = new THREE.Mesh(new THREE.SphereGeometry(0.9, 12, 10),
+          new THREE.MeshBasicMaterial({ color: 0xff5a1e, transparent: true, opacity: 0.35, depthWrite: false }));
+        rock.add(glow);
+        const from = pos.clone().add(new THREE.Vector3(-7, 20, -4));
+        rock.position.copy(from);
+        flashMesh(rock, delay, 0, { fade: false, update: (e, dt, k) => {
+          e.mesh.position.lerpVectors(from, pos.clone().setY(0.6), k * k);
+          e.mesh.rotation.y += dt * 7; e.mesh.rotation.x += dt * 5;
+          spawnParticles(e.mesh.position, 0xff7a2e, 3, 1.5, 0.4, 0.13, { gravity: 0 });
+        }});
+      } else {
+        // Frost gathers over the visible circle before shards erupt.
+        spawnParticles(pos.clone().setY(0.4), color, 22, 2.5, delay, 0.1,
+          { gravity: 3, spread: 2.4 });
+      }
       break;
     }
     case "earthwall": {
-      const pos = aimPoint(f, 14);
-      const wall = new THREE.Mesh(new THREE.BoxGeometry(5, 3.2, 0.8), MAT.stone);
-      wall.position.set(pos.x, 1.6, pos.z);
-      wall.lookAt(f.pos.x, 1.6, f.pos.z);
+      let pos = aimPoint(f, 14);
+      const pushed = pushOutOfCircles(pos, 1.2, pillars);
+      pos = new THREE.Vector3(pushed.x, 0, pushed.z);
+      const wall = new THREE.Mesh(new THREE.BoxGeometry(5, 3.2, 0.8), MAT.stone.clone());
+      wall.position.set(pos.x, -1.4, pos.z); // rises out of the ground
+      wall.lookAt(f.pos.x, -1.4, f.pos.z);
       wall.castShadow = true;
       scene.add(wall);
-      walls.push({ mesh: wall, hp: 40, until: t + 6, pos: pos.clone(), r: 2.6 });
-      spawnParticles(pos.clone().setY(1), 0x9a8f7d, 24, 4, 0.6);
+      walls.push({ mesh: wall, hp: 40, until: t + 6, pos: pos.clone(), r: 2.6, bornAt: t });
+      spawnParticles(pos.clone().setY(0.4), 0xc9a878, 34, 4.5, 0.8, 0.12, { spread: 1.8 });
+      spawnRing(pos, 0xc9a878, 3, 0.5, 0.15);
       break;
     }
     case "voidlance": {
-      const end = eye.clone().add(dir.clone().multiplyScalar(45));
-      const geo = new THREE.BufferGeometry().setFromPoints([eye, end]);
-      const beam = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xb46bff }));
-      flashMesh(beam, 0.22);
-      const beamMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 45, 6),
-        new THREE.MeshBasicMaterial({ color: 0x8a3ffc, transparent: true, opacity: 0.75 }));
-      beamMesh.position.copy(eye).add(dir.clone().multiplyScalar(22.5));
+      // Beam stops at the first pillar face.
+      const endFlat = { x: eye.x + dir.x * 45, z: eye.z + dir.z * 45 };
+      let hit = pillarHitPoint(eye, endFlat);
+      if (hit && eye.y + dir.y * hit.t * 45 > 7.6) hit = null; // aimed over the pillar
+      const length = hit ? Math.max(0.5, hit.t * 45) : 45;
+      const end = eye.clone().add(dir.clone().multiplyScalar(length));
+      const beamMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, length, 7),
+        new THREE.MeshBasicMaterial({ color: 0x8a3ffc, transparent: true, opacity: 0.9, depthWrite: false }));
+      beamMesh.position.copy(eye).add(dir.clone().multiplyScalar(length / 2));
       beamMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
-      flashMesh(beamMesh, 0.22);
-      // Piercing: hit if foe is near the beam line.
+      flashMesh(beamMesh, 0.3);
+      const glowMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, length, 7),
+        new THREE.MeshBasicMaterial({ color: 0xb46bff, transparent: true, opacity: 0.3, depthWrite: false }));
+      glowMesh.position.copy(beamMesh.position);
+      glowMesh.quaternion.copy(beamMesh.quaternion);
+      flashMesh(glowMesh, 0.3);
+      for (let i = 0; i < 14; i++) {
+        spawnParticles(eye.clone().add(dir.clone().multiplyScalar(rand(1, length))),
+          color, 2, 1.6, 0.45, 0.09, { gravity: 0 });
+      }
+      if (hit) spawnBurst(end, color, 22, 5, 0.5);
       const toFoe = eyePos(foe).sub(eye);
       const along = toFoe.dot(dir);
-      if (along > 0 && along < 45) {
+      if (along > 0 && along < length && !losBlocked(eye, foe.pos)) {
         const closest = eye.clone().add(dir.clone().multiplyScalar(along));
         if (closest.distanceTo(eyePos(foe)) < 1.1) applyDamage(foe, dmg(25), eye, f);
       }
@@ -523,17 +751,20 @@ function castSpell(f, spell, damageScale = 1, aimErrorDeg = 0) {
     }
     case "dragon": {
       const cone = new THREE.Mesh(new THREE.ConeGeometry(3.4, 13, 14, 1, true),
-        new THREE.MeshBasicMaterial({ color: 0xff6a2e, transparent: true, opacity: 0.4,
+        new THREE.MeshBasicMaterial({ color: 0xff6a2e, transparent: true, opacity: 0.32,
           side: THREE.DoubleSide, depthWrite: false }));
       cone.position.copy(eye).add(dir.clone().multiplyScalar(6.5));
       cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir.clone().normalize());
-      flashMesh(cone, 1.4);
-      // 30 damage over the cone duration, in ticks.
+      flashMesh(cone, 1.4, 0, { update: (e, dt) => {
+        // Continuous flame particles down the cone.
+        spawnParticles(eye.clone().add(dir.clone().multiplyScalar(1.2)),
+          Math.random() < 0.5 ? 0xff7a2e : 0xffa63b, 5, 11, 0.55, 0.14,
+          { dir: dir.clone(), cone: 0.34, gravity: 2 });
+      }});
       for (let i = 1; i <= 4; i++) {
         areas.push({ at: t + i * 0.35, pos: null, radius: 0, dmg: dmg(30) / 4,
           owner: f, kind: "dragonTick", dir: dir.clone(), eye: eye.clone() });
       }
-      spawnParticles(eye.clone().add(dir.clone().multiplyScalar(3)), 0xff7a2e, 40, 7, 0.8, 0.13);
       break;
     }
   }
@@ -615,9 +846,12 @@ function meleeAttack(f) {
   const dist = foe.pos.distanceTo(f.pos);
   const toFoe = foe.pos.clone().sub(f.pos).setY(0).normalize();
   const facing = facingDir(f).setY(0).normalize();
-  if (dist <= range + 0.6 && facing.dot(toFoe) > 0.35) {
+  if (dist <= range + 0.6 && facing.dot(toFoe) > 0.35 && !losBlocked(f.pos, foe.pos)) {
     applyDamage(foe, dmg, f.pos, f);
-    if (knock) foe.pos.add(toFoe.multiplyScalar(knock * 0.55));
+    if (knock) {
+      const { end } = clampDash(foe.pos, toFoe, knock * 0.55, BODY_R, pillars);
+      foe.pos.x = end.x; foe.pos.z = end.z;
+    }
   }
   // Walls can be hacked down.
   for (const w of walls) {
@@ -631,21 +865,12 @@ function clampToArena(f) {
     f.pos.x *= (ARENA_R - 0.8) / d;
     f.pos.z *= (ARENA_R - 0.8) / d;
   }
-  for (const p of pillars) {
-    const dx = f.pos.x - p.x, dz = f.pos.z - p.z;
-    const dist = Math.hypot(dx, dz);
-    if (dist < p.r + 0.45 && dist > 0.001) {
-      f.pos.x = p.x + (dx / dist) * (p.r + 0.45);
-      f.pos.z = p.z + (dz / dist) * (p.r + 0.45);
-    }
-  }
+  // Solid pillars: radial push-out, so movement slides around them.
+  const out = pushOutOfCircles(f.pos, BODY_R, pillars);
+  f.pos.x = out.x; f.pos.z = out.z;
   for (const w of walls) {
-    const dx = f.pos.x - w.pos.x, dz = f.pos.z - w.pos.z;
-    const dist = Math.hypot(dx, dz);
-    if (dist < 1.1 && dist > 0.001) {
-      f.pos.x = w.pos.x + (dx / dist) * 1.1;
-      f.pos.z = w.pos.z + (dz / dist) * 1.1;
-    }
+    const wOut = pushOutOfCircles(f.pos, 0.45, [{ x: w.pos.x, z: w.pos.z, r: 0.65 }]);
+    f.pos.x = wOut.x; f.pos.z = wOut.z;
   }
 }
 
@@ -764,8 +989,12 @@ addEventListener("mouseup", (e) => {
       const mpCost = 10 + player.charge * 30; // 10% -> 40% of the 100 base pool
       if (player.mp >= mpCost) {
         spendMp(player, mpCost);
-        const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.2 + player.charge * 0.22, 10, 8),
-          new THREE.MeshBasicMaterial({ color: 0xaad4ff }));
+        const mesh = new THREE.Group();
+        mesh.add(new THREE.Mesh(new THREE.SphereGeometry(0.2 + player.charge * 0.22, 10, 8),
+          new THREE.MeshBasicMaterial({ color: 0xd6ecff })));
+        mesh.add(new THREE.Mesh(new THREE.SphereGeometry(0.34 + player.charge * 0.3, 10, 8),
+          new THREE.MeshBasicMaterial({ color: 0x7ab8ff, transparent: true, opacity: 0.35, depthWrite: false })));
+        spawnBurst(eyePos(player).add(facingDir(player).multiplyScalar(0.8)), 0xaad4ff, 12, 3, 0.35);
         const eye = eyePos(player), dir = facingDir(player);
         mesh.position.copy(eye).add(dir.clone().multiplyScalar(0.8));
         scene.add(mesh);
@@ -832,6 +1061,16 @@ function updateBot(dt) {
   const wantDist = bot.stance === "weapon" ? 1.8 : 13;
   if (dist > wantDist + 2) move.add(fwd);
   else if (dist < wantDist - 2) move.sub(fwd);
+  // Steer around pillars instead of grinding into them.
+  for (const p of pillars) {
+    const dx = bot.pos.x - p.x, dz = bot.pos.z - p.z;
+    const d = Math.hypot(dx, dz);
+    if (d > 0.01 && d < p.r + 2.2) {
+      const away = new THREE.Vector3(dx / d, 0, dz / d);
+      const tangent = new THREE.Vector3(-away.z, 0, away.x).multiplyScalar(bot.strafeDir);
+      move.add(away.multiplyScalar(1.1)).add(tangent.multiplyScalar(0.9));
+    }
+  }
   const speed = 4.6 * (t < bot.hasteUntil ? 1.35 : 1) * (t < bot.slowUntil ? 0.7 : 1);
   if (!bot.pendingSpell) bot.pos.add(move.normalize().multiplyScalar(speed * dt));
   clampToArena(bot);
@@ -892,9 +1131,14 @@ function resetFighter(f, x, z, yaw) {
   f.yaw = yaw;
 }
 function clearTransient() {
-  for (const p of projectiles) scene.remove(p.mesh);
+  for (const p of projectiles) { scene.remove(p.mesh); }
   for (const w of walls) scene.remove(w.mesh);
-  for (const e of effects) scene.remove(e.mesh);
+  for (const e of effects) disposeEffect(e);
+  for (const fx of [playerFx, botFx]) {
+    fx.cast.visible = fx.hasteRing.visible = fx.barrierShell.visible = false;
+    fx.empowerRing.visible = fx.delayedMarker.visible = false;
+  }
+  chargeGlow.visible = false;
   projectiles.length = areas.length = walls.length = effects.length = delayedCasts.length = 0;
   playerCircle.visible = botCircle.visible = false;
 }
@@ -1072,10 +1316,24 @@ function updateFighterCommon(f, dt) {
 function updateProjectiles(dt) {
   for (let i = projectiles.length - 1; i >= 0; i--) {
     const p = projectiles[i];
+    const prev = p.mesh.position.clone();
     p.mesh.position.add(p.vel.clone().multiplyScalar(dt));
-    spawnParticles(p.mesh.position, p.kind === "fireball" ? 0xff7a2e : 0xaad4ff, 1, 0.6, 0.3, 0.07);
+    if (p.spin) { p.mesh.rotation.y += dt * p.spin; p.mesh.rotation.x += dt * p.spin * 0.6; }
+    // Fire trail / energy trail.
+    spawnParticles(p.mesh.position,
+      p.kind === "fireball" ? (Math.random() < 0.5 ? 0xff7a2e : 0xffa63b) : 0xaad4ff,
+      p.kind === "fireball" ? 3 : 2, 1.2, 0.4, 0.1, { gravity: 1 });
     const foe = opponentOf(p.owner);
     let dead = p.mesh.position.y < 0.1 || p.mesh.position.length() > ARENA_R + 4;
+    // Solid pillars stop projectiles at their face.
+    if (!dead && p.mesh.position.y < 7.6) {
+      const hit = pillarHitPoint(prev, p.mesh.position, 0.25);
+      if (hit) {
+        p.mesh.position.set(hit.point.x, p.mesh.position.y, hit.point.z);
+        spawnBurst(p.mesh.position.clone(), 0xc9bda6, 16, 4, 0.45, 0.1);
+        dead = true;
+      }
+    }
     if (!dead && p.mesh.position.distanceTo(eyePos(foe)) < 0.95) {
       applyDamage(foe, p.dmg, p.owner.pos, p.owner);
       dead = true;
@@ -1088,11 +1346,14 @@ function updateProjectiles(dt) {
       }
     }
     if (dead) {
-      if (p.splash) {
-        spawnParticles(p.mesh.position, 0xff7a2e, 34, 7, 0.7, 0.12);
-        if (p.mesh.position.distanceTo(eyePos(foe)) < 3.6) {
-          applyDamage(foe, p.splash, p.mesh.position, p.owner);
-        }
+      if (p.kind === "fireball") {
+        spawnParticles(p.mesh.position, 0xff7a2e, 40, 8, 0.75, 0.14);
+        spawnRing(p.mesh.position, 0xffa63b, 3.2, 0.45, Math.max(0.15, p.mesh.position.y - 0.6));
+      }
+      if (p.splash &&
+          p.mesh.position.distanceTo(eyePos(foe)) < 3.6 &&
+          !losBlocked(p.mesh.position, foe.pos)) {
+        applyDamage(foe, p.splash, p.mesh.position, p.owner);
       }
       scene.remove(p.mesh);
       projectiles.splice(i, 1);
@@ -1112,28 +1373,58 @@ function updateAreasAndEffects() {
       const along = toFoe.dot(a.dir);
       if (along > 0 && along < 13) {
         const closest = a.eye.clone().add(a.dir.clone().multiplyScalar(along));
-        if (closest.distanceTo(eyePos(foe)) < 2.6) applyDamage(foe, a.dmg, a.eye, a.owner);
+        if (closest.distanceTo(eyePos(foe)) < 2.6 && !losBlocked(a.eye, foe.pos)) {
+          applyDamage(foe, a.dmg, a.eye, a.owner);
+        }
       }
       continue;
     }
     const isMeteor = a.kind === "meteor";
-    spawnParticles(a.pos.clone().setY(0.6), isMeteor ? 0xff7a2e : 0xaad4ff,
-      isMeteor ? 60 : 40, isMeteor ? 10 : 6, 0.9, 0.14);
+    if (isMeteor) {
+      spawnParticles(a.pos.clone().setY(0.7), 0xff7a2e, 70, 11, 1, 0.15);
+      spawnParticles(a.pos.clone().setY(0.7), 0xffa63b, 30, 7, 0.8, 0.13, { gravity: -2 });
+      spawnRing(a.pos, 0xff7a2e, a.radius + 1.2, 0.6, 0.2);
+      spawnRing(a.pos, 0xffd97a, a.radius * 0.6, 0.45, 0.35);
+    } else {
+      // Ice shards erupt from the ground, then shatter into frost.
+      for (let j = 0; j < 12; j++) {
+        const ang = (j / 12) * Math.PI * 2 + rand(-0.2, 0.2);
+        const rr = rand(0.4, a.radius * 0.85);
+        const shard = new THREE.Mesh(new THREE.ConeGeometry(0.28, rand(1.2, 2.4), 6),
+          new THREE.MeshBasicMaterial({ color: 0xcfe9ff, transparent: true, opacity: 0.9 }));
+        shard.position.set(a.pos.x + Math.cos(ang) * rr, 0.1, a.pos.z + Math.sin(ang) * rr);
+        shard.rotation.z = rand(-0.35, 0.35);
+        const targetY = shard.geometry.parameters.height / 2;
+        flashMesh(shard, 0.85, 0, { update: (e, dt, k) => {
+          e.mesh.position.y = 0.1 + targetY * Math.min(1, k * 3.2);
+        }});
+      }
+      spawnParticles(a.pos.clone().setY(0.6), 0xaad4ff, 44, 6, 0.9, 0.12, { gravity: -3 });
+      spawnRing(a.pos, 0x7ab8ff, a.radius + 0.6, 0.5, 0.15);
+    }
     const disc = new THREE.Mesh(new THREE.CircleGeometry(a.radius, 32),
       new THREE.MeshBasicMaterial({ color: isMeteor ? 0xff7a2e : 0x7ab8ff,
         transparent: true, opacity: 0.45, depthWrite: false }));
     disc.rotation.x = -Math.PI / 2;
     disc.position.set(a.pos.x, 0.06, a.pos.z);
     flashMesh(disc, 0.45);
-    if (foe.pos.distanceTo(a.pos) < a.radius) {
+    // A pillar fully between the blast centre and a fighter shields them.
+    if (foe.pos.distanceTo(a.pos) < a.radius && !losBlocked(a.pos, foe.pos)) {
       applyDamage(foe, a.dmg, a.pos, a.owner);
       if (a.kind === "frostbite") foe.slowUntil = t + 3;
     }
-    if (a.owner.pos.distanceTo(a.pos) < a.radius * 0.7 && isMeteor) {
-      applyDamage(a.owner, a.dmg * 0.4, a.pos, a.owner); // standing in your own meteor hurts
+    if (a.owner.pos.distanceTo(a.pos) < a.radius * 0.7 && isMeteor &&
+        !losBlocked(a.pos, a.owner.pos)) {
+      applyDamage(a.owner, a.dmg * 0.4, a.pos, a.owner);
     }
   }
   for (let i = walls.length - 1; i >= 0; i--) {
+    const w = walls[i];
+    const rise = clamp((t - (w.bornAt || t)) / 0.45, 0, 1);
+    w.mesh.position.y = -1.4 + 3.0 * (1 - Math.pow(1 - rise, 3));
+    if (rise < 1 && Math.random() < 0.7) {
+      spawnParticles(w.pos.clone().setY(0.3), 0xc9a878, 2, 2.5, 0.5, 0.1, { spread: 1.6 });
+    }
     if (t > walls[i].until || walls[i].hp <= 0) {
       spawnParticles(walls[i].pos.clone().setY(1.4), 0x9a8f7d, 26, 5, 0.7);
       scene.remove(walls[i].mesh);
@@ -1143,29 +1434,159 @@ function updateAreasAndEffects() {
   for (let i = delayedCasts.length - 1; i >= 0; i--) {
     if (t >= delayedCasts[i].at) {
       const d = delayedCasts.splice(i, 1)[0];
+      spawnBurst(eyePos(d.owner).setY(2.3), 0xb46bff, 26, 5, 0.55);
       // Aims where the caster aims at release; death does not cancel it.
       castSpell(d.owner, d.spell, d.damageScale, d.aimErrorDeg);
     }
   }
+  const dt = clamp(now() - (updateAreasAndEffects._last || now()), 0, 0.05);
+  updateAreasAndEffects._last = now();
   for (let i = effects.length - 1; i >= 0; i--) {
     const e = effects[i];
     if (t > e.until) {
-      scene.remove(e.mesh);
+      disposeEffect(e);
       effects.splice(i, 1);
       continue;
+    }
+    const life = Math.max(0.001, e.until - (e.start || t));
+    const k = clamp((t - (e.start || t)) / life, 0, 1);
+    if (e.update) e.update(e, dt, k);
+    if (e.vel) e.mesh.position.add(e.vel.clone().multiplyScalar(dt));
+    if (e.spin) {
+      e.mesh.rotation.x += e.spin.x * dt;
+      e.mesh.rotation.y += e.spin.y * dt;
+      e.mesh.rotation.z += e.spin.z * dt;
+    }
+    if (e.scaleTo !== null && e.scaleTo !== undefined) {
+      const from = e._scaleFrom ?? (e._scaleFrom = e.mesh.scale.x);
+      e.mesh.scale.setScalar(from + (e.scaleTo - from) * (1 - Math.pow(1 - k, 2)));
+    }
+    if (e.grow) e.mesh.scale.multiplyScalar(1 + e.grow * dt);
+    if (e.fade) {
+      e.mesh.traverse((o) => {
+        if (o.material && o.userData.baseOpacity !== undefined) {
+          o.material.opacity = o.userData.baseOpacity * (1 - k);
+        }
+      });
     }
     if (e.vels) {
       const pos = e.mesh.geometry.attributes.position;
       for (let j = 0; j < e.vels.length; j++) {
-        e.vels[j].y += (e.gravity || 0) * 0.016;
+        e.vels[j].y += (e.gravity || 0) * dt;
         pos.setXYZ(j,
-          pos.getX(j) + e.vels[j].x * 0.016,
-          Math.max(0.05, pos.getY(j) + e.vels[j].y * 0.016),
-          pos.getZ(j) + e.vels[j].z * 0.016);
+          pos.getX(j) + e.vels[j].x * dt,
+          Math.max(0.05, pos.getY(j) + e.vels[j].y * dt),
+          pos.getZ(j) + e.vels[j].z * dt);
       }
       pos.needsUpdate = true;
     }
-    if (e.grow) e.mesh.scale.multiplyScalar(1 + e.grow * 0.016);
+  }
+}
+
+
+// Casting runes/motes, buff auras, delayed marker, charge glow.
+function updatePersistentFx(dt) {
+  const t = now();
+  for (const f of [player, bot]) {
+    const fx = fxOf(f);
+    const eye = eyePos(f);
+    const dir = facingDir(f);
+
+    // Casting: orbiting motes (and, for the player, the typed letters as
+    // glowing runes) grow with the buffer. The bot shows motes only, so its
+    // exact combination is not given away.
+    let castCount = 0;
+    if (f === player && player.casting) {
+      castCount = player.buffer.replace(/ /g, "").length;
+    } else if (f === bot && bot.pendingSpell) {
+      const total = bot.pendingSpell.combo.length * 0.45 + 0.3;
+      castCount = clamp(Math.floor((total - (bot.castEndsAt - t)) / 0.45) + 1,
+        1, bot.pendingSpell.combo.length);
+    }
+    const showCast = f === player ? player.casting : !!bot.pendingSpell;
+    fx.cast.visible = showCast && game.state === "fighting";
+    if (fx.cast.visible) {
+      fx.cast.position.copy(eye).add(dir.clone().multiplyScalar(f === player ? 1.15 : 0.85));
+      fx.cast.position.y -= 0.12;
+      fx.ring.rotation.z = t * 2.4;
+      const radius = 0.42 + castCount * 0.045;
+      fx.ring.scale.setScalar(0.8 + castCount * 0.09);
+      fx.motes.forEach((m, i) => {
+        const a = t * 3.2 + (i / Math.max(1, castCount + 2)) * Math.PI * 2;
+        m.visible = i < castCount + 2;
+        m.position.set(Math.cos(a) * radius, Math.sin(t * 4 + i) * 0.14, Math.sin(a) * radius);
+        m.rotation.y = t * 5 + i;
+      });
+      const letters = player.buffer.replace(/ /g, "");
+      fx.letters.forEach((sp, i) => {
+        sp.visible = f === player && i < letters.length;
+        if (!sp.visible) return;
+        sp.material.map = letterTextures[letters[i]];
+        const a = -t * 1.6 + (i / Math.max(1, letters.length)) * Math.PI * 2;
+        sp.position.set(Math.cos(a) * (radius + 0.22),
+          0.3 + Math.sin(t * 3 + i * 1.3) * 0.07, Math.sin(a) * (radius + 0.22));
+      });
+    }
+
+    // Haste aura + wind streaks while moving.
+    const hasted = t < f.hasteUntil && game.state === "fighting";
+    fx.hasteRing.visible = hasted;
+    if (hasted) {
+      fx.hasteRing.position.set(f.pos.x, 0.22, f.pos.z);
+      fx.hasteRing.rotation.z = t * 3;
+      fx.hasteRing.scale.setScalar(1 + Math.sin(t * 7) * 0.12);
+      if (t > fx.trailAt) {
+        fx.trailAt = t + 0.06;
+        spawnParticles(f.pos.clone().setY(1), 0x7dff8a, 2, 1.6, 0.4, 0.08, { gravity: 0 });
+      }
+    }
+
+    // Barrier shell, opacity tracks remaining absorb.
+    const barrierUp = f.barrierHp > 0 && t < f.barrierUntil && game.state === "fighting";
+    fx.barrierShell.visible = barrierUp;
+    if (barrierUp) {
+      fx.barrierShell.position.set(f.pos.x, 1.25, f.pos.z);
+      fx.barrierShell.scale.setScalar(1 + Math.sin(t * 5) * 0.045);
+      fx.barrierShell.material.opacity = 0.08 + 0.14 * (f.barrierHp / 25);
+      fx.barrierShell.rotation.y = t * 0.8;
+    }
+
+    // Empower glow ring until the next spell consumes it.
+    fx.empowerRing.visible = f.empowered && game.state === "fighting";
+    if (fx.empowerRing.visible) {
+      fx.empowerRing.position.set(f.pos.x, 1.05 + Math.sin(t * 4) * 0.12, f.pos.z);
+      fx.empowerRing.rotation.z = -t * 2.6;
+      if (Math.random() < 0.35) {
+        spawnParticles(eye, 0xffd97a, 1, 1.4, 0.5, 0.08, { gravity: 2.5 });
+      }
+    }
+
+    // Delayed Casting marker: floating rune above the caster, pulsing
+    // faster as the queued spell's release approaches.
+    const queued = delayedCasts.find((d) => d.owner === f);
+    fx.delayedMarker.visible = (f.delayedFlag || !!queued) && game.state === "fighting";
+    if (fx.delayedMarker.visible) {
+      fx.delayedMarker.position.set(f.pos.x, 2.75 + Math.sin(t * 3) * 0.12, f.pos.z);
+      const urgency = queued ? clamp(1 - (queued.at - t) / 5, 0, 1) : 0.25;
+      fx.gem.rotation.y = t * (2 + urgency * 7);
+      fx.gem.scale.setScalar(1 + Math.sin(t * (4 + urgency * 10)) * 0.22);
+      fx.orbit.rotation.z = t * (1.5 + urgency * 4);
+      if (Math.random() < 0.25 + urgency * 0.4) {
+        spawnParticles(fx.delayedMarker.position.clone(), 0xb46bff, 1, 1.2, 0.5, 0.08, { gravity: 0 });
+      }
+    }
+  }
+
+  // Power-shot charge glow grows with the charge.
+  chargeGlow.visible = player.charging && game.state === "fighting";
+  if (chargeGlow.visible) {
+    chargeGlow.scale.setScalar(0.6 + player.charge * 2.1);
+    chargeGlow.material.opacity = 0.55 + player.charge * 0.45;
+    chargeGlow.rotation.y = t * 6;
+    if (Math.random() < 0.6) {
+      spawnParticles(eyePos(player).add(facingDir(player).multiplyScalar(0.9)),
+        0xaad4ff, 2, 1.4, 0.35, 0.07, { gravity: 0 });
+    }
   }
 }
 
@@ -1293,6 +1714,11 @@ function frame() {
     }
   } else if (game.state === "menu" || game.state === "matchEnd") {
     for (const mesh of Object.values(viewHeld)) mesh.visible = false;
+    chargeGlow.visible = false;
+    for (const fx of [playerFx, botFx]) {
+      fx.cast.visible = fx.hasteRing.visible = fx.barrierShell.visible = false;
+      fx.empowerRing.visible = fx.delayedMarker.visible = false;
+    }
     // Slow orbit of the arena behind the menu.
     const a = t * 0.07;
     camera.position.set(Math.cos(a) * 34, 15, Math.sin(a) * 34);
@@ -1301,6 +1727,7 @@ function frame() {
     botGroup.rotation.y = Math.PI;
   }
   if (game.state !== "menu") {
+    updatePersistentFx(dt);
     updateBotModel();
     updateGroundCircle();
     updateHud();
