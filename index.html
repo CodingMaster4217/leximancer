@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leximancer — spell duels by typing</title>
+<link rel="stylesheet" href="src/style.css">
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="game"></div>
+
+<div id="hud" class="hidden">
+  <div id="crosshair">+</div>
+  <div id="topbar">
+    <div id="score">You 0 — 0 Bot</div>
+    <div id="timer">3:00</div>
+    <div id="roundlabel">Round 1</div>
+  </div>
+  <div id="announce"></div>
+  <div id="buffer-wrap">
+    <div id="buffer"></div>
+    <div id="buffer-hint"></div>
+  </div>
+  <div id="bars">
+    <div class="bar-row"><span class="bar-label">HP</span>
+      <div class="bar"><div id="hp-fill" class="fill hp"></div></div><span id="hp-num"></span></div>
+    <div class="bar-row"><span class="bar-label">MP</span>
+      <div class="bar"><div id="mp-fill" class="fill mp"></div></div><span id="mp-num"></span></div>
+    <div class="bar-row"><span class="bar-label">ST</span>
+      <div class="bar"><div id="st-fill" class="fill st"></div></div><span id="st-num"></span></div>
+    <div id="stance">Stance: Wand [1]</div>
+    <div id="bot-hp">Bot HP: 100</div>
+  </div>
+  <div id="spellbook" class="hidden"></div>
+  <div id="message"></div>
+</div>
+
+<div id="overlay">
+  <div id="panel">
+    <h1>Leximancer</h1>
+    <p class="tagline">First-person spell duels where your keyboard is the spellbook.
+      Hold right mouse, type a spell from Q/W/E/A/S/D, left-click to fire.
+      Typos bend the spell. There is no backspace.</p>
+    <div id="loadout">
+      <label>Weapon
+        <select id="weapon-choice">
+          <option value="sword">Sword</option>
+          <option value="dagger">Dagger</option>
+        </select>
+      </label>
+      <label>Shield
+        <select id="shield-choice">
+          <option value="small">Small shield</option>
+          <option value="big">Big shield</option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" id="practice-choice"> Practice mode (bot passive)</label>
+    </div>
+    <button id="start-btn">Enter the arena</button>
+    <div id="controls-summary">
+      <p><b>WASD</b> move · <b>Mouse</b> look · <b>Shift</b> sprint · <b>Ctrl/C</b> crouch · <b>Space</b> jump</p>
+      <p><b>Hold Right Mouse</b> cast (type Q/W/E/A/S/D, Space chains a second spell) · <b>Left Click</b> fire</p>
+      <p><b>Hold Left Mouse</b> (not casting) charge power shot · <b>Right Click</b> cancels the charge</p>
+      <p><b>1/2/3</b> wand / weapon / shield · weapon &amp; shield: <b>Left</b> attack, <b>Right</b> block,
+         <b>R + letter</b> chantless 1-letter magic</p>
+      <p><b>B</b> spellbook · <b>Esc</b> pause</p>
+    </div>
+    <p id="overlay-note"></p>
+  </div>
+</div>
+
+<script type="module" src="src/main.js"></script>
+</body>
+</html>

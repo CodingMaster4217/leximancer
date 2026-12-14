@@ -1,0 +1,1253 @@
+// Leximancer prototype — medieval first-person spell duels by typing.
+// Greybox/low-poly, no external assets. Three.js from CDN import map.
+import * as THREE from "three";
+import {
+  SPELLS, spellByCombo, matchSpell, evaluateBuffer, bufferQuality,
+  manaCapAt, isUnlocked, unlockTimeForTier,
+} from "./spells.js";
+
+const $ = (id) => document.getElementById(id);
+const ARENA_R = 28;
+const ROUND_SECONDS = 180;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rand = (a, b) => a + Math.random() * (b - a);
+
+// ---------------------------------------------------------------- renderer
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+} catch (e) {
+  $("overlay-note").textContent =
+    "WebGL could not start in this browser, so the arena cannot be drawn. Try a recent desktop browser with hardware acceleration enabled.";
+  throw e;
+}
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+$("game").appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87a5c4);
+scene.fog = new THREE.Fog(0x87a5c4, 60, 160);
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.1, 300);
+scene.add(camera);
+
+scene.add(new THREE.HemisphereLight(0xcfe4ff, 0x5a4632, 0.95));
+const sun = new THREE.DirectionalLight(0xfff2d0, 1.6);
+sun.position.set(30, 45, 20);
+sun.castShadow = true;
+sun.shadow.camera.left = -40; sun.shadow.camera.right = 40;
+sun.shadow.camera.top = 40; sun.shadow.camera.bottom = -40;
+scene.add(sun);
+
+const MAT = {
+  stone: new THREE.MeshStandardMaterial({ color: 0x9a8f7d, flatShading: true }),
+  stoneDark: new THREE.MeshStandardMaterial({ color: 0x6f6455, flatShading: true }),
+  wood: new THREE.MeshStandardMaterial({ color: 0x7a5230, flatShading: true }),
+  sand: new THREE.MeshStandardMaterial({ color: 0xc2a878, flatShading: true }),
+  grass: new THREE.MeshStandardMaterial({ color: 0x5d7a44, flatShading: true }),
+  iron: new THREE.MeshStandardMaterial({ color: 0xb8bcc4, flatShading: true, metalness: 0.6, roughness: 0.4 }),
+  gold: new THREE.MeshStandardMaterial({ color: 0xd9a83b, flatShading: true, metalness: 0.5, roughness: 0.35 }),
+  robe: new THREE.MeshStandardMaterial({ color: 0x4a3a7a, flatShading: true }),
+  robeBot: new THREE.MeshStandardMaterial({ color: 0x7a2e2e, flatShading: true }),
+  skin: new THREE.MeshStandardMaterial({ color: 0xe0b08a, flatShading: true }),
+  banner: new THREE.MeshStandardMaterial({ color: 0x8e2f3c, flatShading: true, side: THREE.DoubleSide }),
+  banner2: new THREE.MeshStandardMaterial({ color: 0x2f4a8e, flatShading: true, side: THREE.DoubleSide }),
+};
+
+const pillars = []; // {x, z, r}
+function buildArena() {
+  const ground = new THREE.Mesh(new THREE.CircleGeometry(ARENA_R + 26, 48), MAT.grass);
+  ground.rotation.x = -Math.PI / 2; ground.position.y = -0.02; ground.receiveShadow = true;
+  scene.add(ground);
+  const floor = new THREE.Mesh(new THREE.CircleGeometry(ARENA_R, 48), MAT.sand);
+  floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true;
+  scene.add(floor);
+  const ring = new THREE.Mesh(new THREE.RingGeometry(ARENA_R - 0.6, ARENA_R, 48),
+    new THREE.MeshBasicMaterial({ color: 0x8a6d3b, side: THREE.DoubleSide }));
+  ring.rotation.x = -Math.PI / 2; ring.position.y = 0.01;
+  scene.add(ring);
+
+  // Pillars for cover.
+  const pillarGeo = new THREE.CylinderGeometry(1.1, 1.3, 7, 8);
+  const capGeo = new THREE.BoxGeometry(3, 0.7, 3);
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+    const x = Math.cos(a) * 16, z = Math.sin(a) * 16;
+    const p = new THREE.Mesh(pillarGeo, MAT.stone);
+    p.position.set(x, 3.5, z); p.castShadow = true; p.receiveShadow = true;
+    const cap = new THREE.Mesh(capGeo, MAT.stoneDark);
+    cap.position.set(x, 7.2, z); cap.castShadow = true;
+    const base = new THREE.Mesh(capGeo, MAT.stoneDark);
+    base.position.set(x, 0.35, z);
+    scene.add(p, cap, base);
+    pillars.push({ x, z, r: 1.5 });
+  }
+
+  // Magic barrier.
+  const barrier = new THREE.Mesh(
+    new THREE.CylinderGeometry(ARENA_R, ARENA_R, 12, 48, 1, true),
+    new THREE.MeshBasicMaterial({ color: 0x7ab8ff, transparent: true, opacity: 0.14,
+      side: THREE.DoubleSide, depthWrite: false }));
+  barrier.position.y = 6;
+  scene.add(barrier);
+  const barrierTop = new THREE.Mesh(new THREE.TorusGeometry(ARENA_R, 0.12, 8, 64),
+    new THREE.MeshBasicMaterial({ color: 0xaad4ff, transparent: true, opacity: 0.7 }));
+  barrierTop.rotation.x = Math.PI / 2; barrierTop.position.y = 12;
+  scene.add(barrierTop);
+
+  // Spectator stands: stepped ring + low-poly crowd + banners + torches.
+  for (let tier = 0; tier < 3; tier++) {
+    const r = ARENA_R + 4 + tier * 3;
+    const step = new THREE.Mesh(new THREE.CylinderGeometry(r + 1.6, r + 1.6, 1.6, 48, 1, true),
+      MAT.stoneDark);
+    step.position.y = 1 + tier * 1.7;
+    scene.add(step);
+    const crowdCount = 90;
+    for (let i = 0; i < crowdCount; i++) {
+      const a = (i / crowdCount) * Math.PI * 2 + tier * 0.05;
+      const body = new THREE.Mesh(new THREE.ConeGeometry(0.42, 1.15, 6),
+        new THREE.MeshStandardMaterial({
+          color: new THREE.Color().setHSL(Math.random(), 0.45, 0.4), flatShading: true }));
+      body.position.set(Math.cos(a) * r, 2.3 + tier * 1.7 + Math.random() * 0.12, Math.sin(a) * r);
+      const head = new THREE.Mesh(new THREE.SphereGeometry(0.26, 7, 6), MAT.skin);
+      head.position.set(body.position.x, body.position.y + 0.78, body.position.z);
+      scene.add(body, head);
+    }
+  }
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    const x = Math.cos(a) * (ARENA_R + 2.2), z = Math.sin(a) * (ARENA_R + 2.2);
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 6.5, 6), MAT.wood);
+    pole.position.set(x, 3.25, z);
+    const cloth = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 2.6),
+      i % 2 ? MAT.banner : MAT.banner2);
+    cloth.position.set(x, 4.6, z);
+    cloth.lookAt(0, 4.6, 0);
+    const flame = new THREE.Mesh(new THREE.ConeGeometry(0.32, 0.9, 7),
+      new THREE.MeshBasicMaterial({ color: 0xffa63b }));
+    flame.position.set(x, 6.9, z);
+    scene.add(pole, cloth, flame);
+    if (i % 2 === 0) {
+      const light = new THREE.PointLight(0xff9a3b, 12, 22);
+      light.position.set(x, 7, z);
+      scene.add(light);
+    }
+  }
+  // Distant castle towers.
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2 + 0.4;
+    const tower = new THREE.Mesh(new THREE.CylinderGeometry(4, 5, 26, 8), MAT.stone);
+    tower.position.set(Math.cos(a) * 85, 13, Math.sin(a) * 85);
+    const roof = new THREE.Mesh(new THREE.ConeGeometry(5.4, 8, 8), MAT.banner);
+    roof.position.set(tower.position.x, 30, tower.position.z);
+    scene.add(tower, roof);
+  }
+}
+buildArena();
+
+// ---------------------------------------------------------------- entities
+function makeFighter(isBot) {
+  return {
+    isBot, name: isBot ? "Bot" : "You",
+    pos: new THREE.Vector3(), vel: new THREE.Vector3(),
+    yaw: 0, pitch: 0, vy: 0, grounded: true, crouch: false,
+    hp: 100, mp: 100, stamina: 150,
+    stance: "wand", swapTimer: 0, weapon: "sword", shield: "small",
+    blocking: false, attackCooldown: 0, swingTimer: 0,
+    hasteUntil: 0, slowUntil: 0, barrierHp: 0, barrierUntil: 0, empowered: false,
+    disruptedUntil: 0, delayedFlag: false, lastSpendAt: -10, lastStaminaSpendAt: -10,
+    casting: false, buffer: "", dissipateAt: 0, glideDir: new THREE.Vector3(),
+    charge: 0, charging: false,
+    // bot brain
+    thinkAt: 0, castEndsAt: 0, pendingSpell: null, strafeDir: 1, strafeUntil: 0,
+  };
+}
+const player = makeFighter(false);
+const bot = makeFighter(true);
+
+const game = {
+  state: "menu", // menu | countdown | fighting | roundEnd | matchEnd | paused
+  practice: false, round: 1, score: { player: 0, bot: 0 },
+  roundTime: 0, stateTimer: 0, announced: new Set(), lastTime: performance.now(),
+};
+
+// Bot low-poly model.
+const botGroup = new THREE.Group();
+{
+  const robe = new THREE.Mesh(new THREE.ConeGeometry(0.62, 1.7, 8), MAT.robeBot);
+  robe.position.y = 0.85; robe.castShadow = true;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.3, 9, 8), MAT.skin);
+  head.position.y = 1.95;
+  const hat = new THREE.Mesh(new THREE.ConeGeometry(0.46, 0.95, 8), MAT.robeBot);
+  hat.position.y = 2.5; hat.rotation.z = 0.12;
+  const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 0.07, 10), MAT.robeBot);
+  brim.position.y = 2.12;
+  botGroup.add(robe, head, hat, brim);
+}
+const botHeld = {};
+function heldMesh(kind) {
+  const g = new THREE.Group();
+  if (kind === "wand") {
+    const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.045, 0.85, 6), MAT.wood);
+    stick.rotation.x = Math.PI / 2.4;
+    const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.09),
+      new THREE.MeshBasicMaterial({ color: 0x7ab8ff }));
+    gem.position.set(0, 0.32, -0.32);
+    g.add(stick, gem);
+  } else if (kind === "sword" || kind === "dagger") {
+    const len = kind === "sword" ? 0.95 : 0.55;
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.035, len, 0.11), MAT.iron);
+    blade.position.y = len / 2 + 0.12;
+    const guard = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.3), MAT.gold);
+    guard.position.y = 0.12;
+    const grip = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.24, 6), MAT.wood);
+    g.add(blade, guard, grip);
+  } else { // shield
+    const big = kind === "bigshield";
+    const board = new THREE.Mesh(
+      new THREE.CylinderGeometry(big ? 0.85 : 0.55, big ? 0.85 : 0.55, 0.08, 18), MAT.wood);
+    board.rotation.x = Math.PI / 2;
+    const boss = new THREE.Mesh(new THREE.SphereGeometry(big ? 0.24 : 0.17, 9, 7), MAT.iron);
+    boss.position.z = -0.07;
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(big ? 0.85 : 0.55, 0.045, 7, 22), MAT.iron);
+    g.add(board, boss, rim);
+  }
+  return g;
+}
+for (const kind of ["wand", "sword", "dagger", "smallshield", "bigshield"]) {
+  botHeld[kind] = heldMesh(kind);
+  botHeld[kind].position.set(0.55, 1.35, -0.25);
+  botHeld[kind].visible = false;
+  botGroup.add(botHeld[kind]);
+}
+scene.add(botGroup);
+
+// Player viewmodels attached to camera.
+const viewHeld = {};
+for (const kind of ["wand", "sword", "dagger", "smallshield", "bigshield"]) {
+  viewHeld[kind] = heldMesh(kind);
+  viewHeld[kind].position.set(0.42, -0.42, -0.75);
+  viewHeld[kind].rotation.set(0.25, -0.15, 0);
+  viewHeld[kind].visible = false;
+  camera.add(viewHeld[kind]);
+}
+viewHeld.bigshield.position.set(0, -0.25, -0.8);
+viewHeld.smallshield.position.set(-0.48, -0.4, -0.7);
+
+// Ground-circle indicators.
+function makeCircle(color) {
+  const m = new THREE.Mesh(new THREE.RingGeometry(0.85, 1, 36),
+    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.85,
+      side: THREE.DoubleSide, depthWrite: false }));
+  m.rotation.x = -Math.PI / 2; m.position.y = 0.05; m.visible = false;
+  scene.add(m);
+  return m;
+}
+const playerCircle = makeCircle(0xffd97a);
+const botCircle = makeCircle(0xff5a4d);
+
+// Transient effects: projectiles, areas, walls, beams, particles.
+const projectiles = []; // {mesh, vel, owner, dmg, splash, kind}
+const areas = [];       // {at, pos, radius, dmg, owner, kind, scale}
+const walls = [];       // {mesh, hp, until, pos, r}
+const effects = [];     // {mesh, until, grow}
+const delayedCasts = []; // {at, owner, spell, damageScale, aimErrorDeg}
+
+function spawnParticles(pos, color, count = 26, speed = 5, life = 0.7, size = 0.09) {
+  const geo = new THREE.BufferGeometry();
+  const positions = new Float32Array(count * 3);
+  const vels = [];
+  for (let i = 0; i < count; i++) {
+    positions.set([pos.x, pos.y, pos.z], i * 3);
+    vels.push(new THREE.Vector3(rand(-1, 1), rand(-0.4, 1.2), rand(-1, 1))
+      .normalize().multiplyScalar(rand(speed * 0.4, speed)));
+  }
+  geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  const points = new THREE.Points(geo, new THREE.PointsMaterial({
+    color, size, transparent: true, opacity: 0.95 }));
+  scene.add(points);
+  effects.push({ mesh: points, until: now() + life, vels, gravity: -6 });
+}
+function flashMesh(mesh, seconds, grow = 0) {
+  scene.add(mesh);
+  effects.push({ mesh, until: now() + seconds, grow });
+}
+function now() { return performance.now() / 1000; }
+function roundElapsed() { return game.state === "fighting" ? game.roundTime : 0; }
+
+// ---------------------------------------------------------------- combat
+function opponentOf(f) { return f === player ? bot : player; }
+function eyePos(f) { return f.pos.clone().add(new THREE.Vector3(0, f.crouch ? 1.15 : 1.62, 0)); }
+function facingDir(f) {
+  return new THREE.Vector3(
+    -Math.sin(f.yaw) * Math.cos(f.pitch), Math.sin(f.pitch),
+    -Math.cos(f.yaw) * Math.cos(f.pitch)).normalize();
+}
+function spendMp(f, amount) {
+  f.mp = Math.max(0, f.mp - amount);
+  f.lastSpendAt = roundElapsed();
+}
+function spendStamina(f, amount) {
+  f.stamina = Math.max(0, f.stamina - amount);
+  f.lastStaminaSpendAt = roundElapsed();
+}
+
+function announce(text, seconds = 2.2) {
+  const el = $("announce");
+  el.textContent = text;
+  el.style.opacity = 1;
+  clearTimeout(announce._t);
+  announce._t = setTimeout(() => { el.style.opacity = 0; }, seconds * 1000);
+}
+function message(text, seconds = 2.6) {
+  const el = $("message");
+  el.textContent = text;
+  clearTimeout(message._t);
+  message._t = setTimeout(() => { el.textContent = ""; }, seconds * 1000);
+}
+
+// Returns true if the hit was blocked (fully or chipped).
+function applyDamage(target, rawDamage, sourcePos, attacker) {
+  if (game.state !== "fighting" || target.hp <= 0) return false;
+  let dmg = rawDamage;
+  if (target.blocking && target.swapTimer <= 0) {
+    const toSource = sourcePos.clone().sub(target.pos); toSource.y = 0;
+    const facing = facingDir(target); facing.y = 0;
+    const angle = THREE.MathUtils.radToDeg(
+      Math.acos(clamp(facing.normalize().dot(toSource.normalize()), -1, 1)));
+    let blockAngle = 0, chip = 0, cost = 0;
+    if (target.stance === "weapon" && target.weapon === "sword") {
+      blockAngle = 50; chip = 0.5; cost = 15;
+    } else if (target.stance === "shield" || (target.stance === "weapon" && target.shield === "small")) {
+      const big = target.shield === "big";
+      blockAngle = big ? 120 : 70;
+      cost = clamp(rawDamage * (big ? 0.3 : 0.5), big ? 5 : 8, big ? 10 : 15);
+      if (target.stamina <= 0) chip = 0.5; // exhausted shield leaks
+    }
+    if (blockAngle && angle <= blockAngle / 2 + 25) {
+      spendStamina(target, cost);
+      dmg = rawDamage * chip;
+      spawnParticles(eyePos(target).add(facingDir(target).multiplyScalar(0.8)), 0xffe9b0, 12, 3, 0.35);
+      if (dmg <= 0) return true;
+    }
+  }
+  if (target.barrierHp > 0 && now() < target.barrierUntil) {
+    const absorbed = Math.min(target.barrierHp, dmg);
+    target.barrierHp -= absorbed;
+    dmg -= absorbed;
+    spawnParticles(eyePos(target), 0x7ab8ff, 14, 3, 0.4);
+  }
+  if (dmg > 0) {
+    target.hp = Math.max(0, target.hp - dmg);
+    spawnParticles(eyePos(target), 0xff5a4d, 16, 4, 0.5);
+    if (target === player) message(`Hit for ${Math.round(dmg)}!`, 1.2);
+    if (target.hp <= 0) endRound(opponentOf(target), "knockout");
+  }
+  return dmg < rawDamage;
+}
+
+function aimPoint(f, maxDist = 42) {
+  // Where the crosshair points on the ground, clamped to range and arena.
+  const eye = eyePos(f), dir = facingDir(f);
+  let t = maxDist;
+  if (dir.y < -0.02) t = Math.min(maxDist, eye.y / -dir.y);
+  const p = eye.clone().add(dir.multiplyScalar(t));
+  p.y = 0;
+  const d = Math.hypot(p.x, p.z);
+  if (d > ARENA_R - 1) { p.x *= (ARENA_R - 1) / d; p.z *= (ARENA_R - 1) / d; }
+  return p;
+}
+function applyAimError(dir, deg) {
+  if (!deg) return dir;
+  const axis = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize();
+  return dir.clone().applyAxisAngle(axis, THREE.MathUtils.degToRad(deg * rand(0.5, 1)));
+}
+
+function castSpell(f, spell, damageScale = 1, aimErrorDeg = 0) {
+  const t = now();
+  const eye = eyePos(f);
+  const dir = applyAimError(facingDir(f), aimErrorDeg);
+  const foe = opponentOf(f);
+  const empowerMult = f.empowered && spell.effect !== "empower" ? 1.5 : 1;
+  if (empowerMult > 1) f.empowered = false;
+  const dmg = (base) => base * damageScale * empowerMult;
+
+  switch (spell.effect) {
+    case "dash": {
+      const flat = facingDir(f); flat.y = 0; flat.normalize();
+      f.pos.add(flat.multiplyScalar(4.5));
+      spawnParticles(eye, 0xaad4ff, 18, 3, 0.4);
+      break;
+    }
+    case "haste": f.hasteUntil = t + 4; spawnParticles(eye, 0x7dff8a, 18, 3, 0.5); break;
+    case "barrier":
+      f.barrierHp = 25; f.barrierUntil = t + 4;
+      spawnParticles(eye, 0x7ab8ff, 22, 3, 0.6); break;
+    case "empower": f.empowered = true; spawnParticles(eye, 0xffd97a, 18, 3, 0.5); break;
+    case "pulse": {
+      const ringMesh = new THREE.Mesh(new THREE.TorusGeometry(2.6, 0.14, 8, 32),
+        new THREE.MeshBasicMaterial({ color: 0xc9a0ff, transparent: true, opacity: 0.85 }));
+      ringMesh.rotation.x = Math.PI / 2;
+      ringMesh.position.copy(f.pos).y = 1;
+      flashMesh(ringMesh, 0.35, 2.2);
+      if (foe.pos.distanceTo(f.pos) < 3.4) {
+        applyDamage(foe, dmg(8), f.pos, f);
+        const push = foe.pos.clone().sub(f.pos).setY(0).normalize().multiplyScalar(3.2);
+        foe.pos.add(push);
+      }
+      break;
+    }
+    case "blink": {
+      const flat = facingDir(f); flat.y = 0; flat.normalize();
+      f.pos.add(flat.multiplyScalar(7));
+      spawnParticles(eye, 0xc9a0ff, 24, 4, 0.5);
+      break;
+    }
+    case "disrupt": {
+      // Hits if the foe is casting (or always, briefly silencing them).
+      const wasCasting = foe.casting || (foe.isBot && foe.pendingSpell);
+      foe.disruptedUntil = t + 1.5;
+      foe.buffer = ""; foe.casting = false;
+      if (foe.isBot) foe.pendingSpell = null;
+      if (wasCasting) foe.delayedFlag = false; // Disrupt stops a delayed cast being cast
+      spawnParticles(eyePos(foe), 0xffd97a, 20, 4, 0.5);
+      if (f === player) message(wasCasting ? "Disrupted their casting!" : "Disrupt cast.", 1.6);
+      break;
+    }
+    case "delayed":
+      f.delayedFlag = true;
+      spawnParticles(eye, 0x9a8fb0, 16, 2.5, 0.6);
+      if (f === player) message("Delayed Casting armed — next spell fires in 5s.", 2);
+      break;
+    case "fireball": {
+      const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.32, 10, 8),
+        new THREE.MeshBasicMaterial({ color: 0xff7a2e }));
+      mesh.position.copy(eye).add(dir.clone().multiplyScalar(0.8));
+      scene.add(mesh);
+      projectiles.push({ mesh, vel: dir.multiplyScalar(26), owner: f,
+        dmg: dmg(18), splash: dmg(10), kind: "fireball" });
+      break;
+    }
+    case "frostbite": case "meteor": {
+      const isMeteor = spell.effect === "meteor";
+      const pos = aimPoint(f);
+      // Typo aim error shifts the area.
+      if (aimErrorDeg) {
+        pos.x += rand(-1, 1) * aimErrorDeg * 0.55;
+        pos.z += rand(-1, 1) * aimErrorDeg * 0.55;
+      }
+      areas.push({ at: t + (isMeteor ? 0.9 : 0.35), pos, radius: isMeteor ? 5 : 3.6,
+        dmg: dmg(isMeteor ? 35 : 12), owner: f, kind: spell.effect });
+      break;
+    }
+    case "earthwall": {
+      const pos = aimPoint(f, 14);
+      const wall = new THREE.Mesh(new THREE.BoxGeometry(5, 3.2, 0.8), MAT.stone);
+      wall.position.set(pos.x, 1.6, pos.z);
+      wall.lookAt(f.pos.x, 1.6, f.pos.z);
+      wall.castShadow = true;
+      scene.add(wall);
+      walls.push({ mesh: wall, hp: 40, until: t + 6, pos: pos.clone(), r: 2.6 });
+      spawnParticles(pos.clone().setY(1), 0x9a8f7d, 24, 4, 0.6);
+      break;
+    }
+    case "voidlance": {
+      const end = eye.clone().add(dir.clone().multiplyScalar(45));
+      const geo = new THREE.BufferGeometry().setFromPoints([eye, end]);
+      const beam = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xb46bff }));
+      flashMesh(beam, 0.22);
+      const beamMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 45, 6),
+        new THREE.MeshBasicMaterial({ color: 0x8a3ffc, transparent: true, opacity: 0.75 }));
+      beamMesh.position.copy(eye).add(dir.clone().multiplyScalar(22.5));
+      beamMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
+      flashMesh(beamMesh, 0.22);
+      // Piercing: hit if foe is near the beam line.
+      const toFoe = eyePos(foe).sub(eye);
+      const along = toFoe.dot(dir);
+      if (along > 0 && along < 45) {
+        const closest = eye.clone().add(dir.clone().multiplyScalar(along));
+        if (closest.distanceTo(eyePos(foe)) < 1.1) applyDamage(foe, dmg(25), eye, f);
+      }
+      break;
+    }
+    case "dragon": {
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(3.4, 13, 14, 1, true),
+        new THREE.MeshBasicMaterial({ color: 0xff6a2e, transparent: true, opacity: 0.4,
+          side: THREE.DoubleSide, depthWrite: false }));
+      cone.position.copy(eye).add(dir.clone().multiplyScalar(6.5));
+      cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir.clone().normalize());
+      flashMesh(cone, 1.4);
+      // 30 damage over the cone duration, in ticks.
+      for (let i = 1; i <= 4; i++) {
+        areas.push({ at: t + i * 0.35, pos: null, radius: 0, dmg: dmg(30) / 4,
+          owner: f, kind: "dragonTick", dir: dir.clone(), eye: eye.clone() });
+      }
+      spawnParticles(eye.clone().add(dir.clone().multiplyScalar(3)), 0xff7a2e, 40, 7, 0.8, 0.13);
+      break;
+    }
+  }
+  clampToArena(f);
+}
+
+function fireBuffer(f) {
+  const buffer = f.buffer;
+  f.buffer = "";
+  f.casting = false;
+  if (!buffer.trim()) return;
+  const { results, totalMp } = evaluateBuffer(buffer, roundElapsed());
+  if (totalMp > f.mp) {
+    if (f === player) message(`Not enough mana (${totalMp} MP needed).`, 1.8);
+    return;
+  }
+  spendMp(f, totalMp);
+  let delay = 0;
+  for (const r of results) {
+    if (r.status === "locked") {
+      if (Math.random() < 0.85) {
+        f.hp = Math.max(0, f.hp - 10);
+        spawnParticles(eyePos(f), 0x9a8fb0, 26, 5, 0.6);
+        if (f === player) message(`${r.spell.name} is still locked — backlash!`, 2);
+        if (f.hp <= 0) endRound(opponentOf(f), "backlash");
+      } else if (f === player) message(`${r.spell.name} is still locked.`, 1.6);
+      continue;
+    }
+    if (r.status === "fizzle") {
+      if (f === player) message("The spell fizzles (short spells must be exact).", 1.6);
+      continue;
+    }
+    if (r.status === "backfire") {
+      if (Math.random() < 0.8) {
+        f.hp = Math.max(0, f.hp - 10);
+        spawnParticles(eyePos(f), 0xff4d4d, 30, 6, 0.7);
+        if (f === player) message("Backfire! The mangled spell hurts you.", 2);
+        if (f.hp <= 0) endRound(opponentOf(f), "backfire");
+      } else if (f === player) message("The mangled spell collapses harmlessly.", 1.6);
+      continue;
+    }
+    const spell = r.spell;
+    const doCast = () => {
+      if (game.state !== "fighting") return;
+      if (spell.effect !== "delayed" && f.delayedFlag) {
+        f.delayedFlag = false;
+        delayedCasts.push({ at: now() + 5, owner: f, spell,
+          damageScale: r.damageScale, aimErrorDeg: r.aimErrorDeg });
+        if (f === player) message(`${spell.name} will release in 5 seconds…`, 2);
+      } else {
+        castSpell(f, spell, r.damageScale, r.aimErrorDeg);
+      }
+    };
+    if (delay > 0) setTimeout(doCast, delay * 1000); else doCast();
+    delay += 0.55; // pause between chained casts to adjust aim
+  }
+}
+
+function meleeAttack(f) {
+  const t = now();
+  if (t < f.attackCooldown || f.swapTimer > 0 || game.state !== "fighting") return;
+  const foe = opponentOf(f);
+  let dmg = 0, range = 0, cost = 0, cooldown = 0, knock = 0;
+  if (f.stance === "weapon") {
+    if (f.weapon === "sword") { dmg = 14; range = 2.2; cost = 20; cooldown = 0.7; }
+    else { dmg = 8; range = 1.7; cost = 12; cooldown = 0.4; }
+  } else if (f.stance === "shield") {
+    dmg = 10; range = 2.0; cost = 25; cooldown = 0.9; knock = 4;
+  } else return;
+  if (f.stamina < cost) {
+    if (f === player) message("Too exhausted!", 1);
+    return;
+  }
+  spendStamina(f, cost);
+  f.attackCooldown = t + cooldown;
+  f.swingTimer = 0.28;
+  const dist = foe.pos.distanceTo(f.pos);
+  const toFoe = foe.pos.clone().sub(f.pos).setY(0).normalize();
+  const facing = facingDir(f).setY(0).normalize();
+  if (dist <= range + 0.6 && facing.dot(toFoe) > 0.35) {
+    applyDamage(foe, dmg, f.pos, f);
+    if (knock) foe.pos.add(toFoe.multiplyScalar(knock * 0.55));
+  }
+  // Walls can be hacked down.
+  for (const w of walls) {
+    if (w.pos.distanceTo(f.pos) < range + w.r) w.hp -= dmg;
+  }
+}
+
+function clampToArena(f) {
+  const d = Math.hypot(f.pos.x, f.pos.z);
+  if (d > ARENA_R - 0.8) {
+    f.pos.x *= (ARENA_R - 0.8) / d;
+    f.pos.z *= (ARENA_R - 0.8) / d;
+  }
+  for (const p of pillars) {
+    const dx = f.pos.x - p.x, dz = f.pos.z - p.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < p.r + 0.45 && dist > 0.001) {
+      f.pos.x = p.x + (dx / dist) * (p.r + 0.45);
+      f.pos.z = p.z + (dz / dist) * (p.r + 0.45);
+    }
+  }
+  for (const w of walls) {
+    const dx = f.pos.x - w.pos.x, dz = f.pos.z - w.pos.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 1.1 && dist > 0.001) {
+      f.pos.x = w.pos.x + (dx / dist) * 1.1;
+      f.pos.z = w.pos.z + (dz / dist) * 1.1;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- input
+const keys = {};
+let rightHeld = false, leftHeld = false, chantlessArmed = false;
+
+addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if ([" ", "control"].includes(k) || e.key === " ") e.preventDefault();
+  keys[k] = true;
+  if (game.state !== "fighting") return;
+
+  if (k === "b") { $("spellbook").classList.toggle("hidden"); return; }
+  if (["1", "2", "3"].includes(k)) {
+    swapStance(player, { 1: "wand", 2: "weapon", 3: "shield" }[k]);
+    return;
+  }
+  // Chantless magic in weapon/shield stance: R arms it, next letter casts.
+  if (k === "r" && player.stance !== "wand") {
+    chantlessArmed = true;
+    message("Chantless: press Q/W/E/A/S/D…", 1.4);
+    return;
+  }
+  if (chantlessArmed && "qweasd".includes(k) && player.stance !== "wand") {
+    chantlessArmed = false;
+    const spell = spellByCombo(k.toUpperCase());
+    if (spell && player.mp >= spell.mp && now() >= player.disruptedUntil) {
+      spendMp(player, spell.mp);
+      castSpell(player, spell);
+    } else if (spell) message("Not enough mana.", 1.2);
+    return;
+  }
+  if (player.casting) {
+    if ("qweasd".includes(k)) {
+      const segments = player.buffer.split(" ");
+      if (segments[segments.length - 1].length < 10) {
+        player.buffer += k.toUpperCase();
+        player.dissipateAt = 0; // typing resets dissipation countdown
+      }
+    } else if (e.key === " ") {
+      const segments = player.buffer.trim().split(" ").filter(Boolean);
+      if (segments.length === 1 && player.buffer.trim()) player.buffer = segments[0] + " ";
+    }
+  }
+});
+addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+
+function swapStance(f, stance) {
+  if (f.stance === stance || f.swapTimer > 0) return;
+  f.stance = stance;
+  f.swapTimer = 0.7;
+  f.blocking = false;
+  f.charging = false; f.charge = 0;
+  if (stance !== "wand") { f.casting = false; }
+}
+
+renderer.domElement.addEventListener("contextmenu", (e) => e.preventDefault());
+addEventListener("mousedown", (e) => {
+  if (game.state !== "fighting" || document.pointerLockElement !== renderer.domElement) return;
+  if (e.button === 2) {
+    rightHeld = true;
+    if (player.charging) { // right-click cancels the power-shot charge
+      const chargedMp = 10 + player.charge * 30;
+      spendMp(player, chargedMp * 0.5);
+      player.charging = false; player.charge = 0;
+      message("Charge cancelled — half the mana lost.", 1.4);
+      return;
+    }
+    if (player.stance === "wand") {
+      if (now() < player.disruptedUntil) { message("Disrupted!", 1); return; }
+      player.casting = true;
+      const flat = facingDir(player); flat.y = 0;
+      const move = moveInputDir();
+      player.glideDir.copy(move.lengthSq() > 0 ? move : flat.normalize());
+      player.dissipateAt = 0;
+    } else {
+      player.blocking = true;
+    }
+  }
+  if (e.button === 0) {
+    leftHeld = true;
+    if (player.casting) {
+      fireBuffer(player);
+    } else if (player.stance === "wand") {
+      if (player.buffer.trim()) { /* leftover buffer: fire it */ fireBuffer(player); }
+      else { player.charging = true; player.charge = 0; }
+    } else {
+      meleeAttack(player);
+    }
+  }
+});
+addEventListener("mouseup", (e) => {
+  if (e.button === 2) {
+    rightHeld = false;
+    player.blocking = false;
+    if (player.casting) {
+      player.casting = false;
+      if (player.buffer.trim()) player.dissipateAt = now() + 2;
+    }
+  }
+  if (e.button === 0) {
+    leftHeld = false;
+    if (player.charging) {
+      player.charging = false;
+      const mpCost = 10 + player.charge * 30; // 10% -> 40% of the 100 base pool
+      if (player.mp >= mpCost) {
+        spendMp(player, mpCost);
+        const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.2 + player.charge * 0.22, 10, 8),
+          new THREE.MeshBasicMaterial({ color: 0xaad4ff }));
+        const eye = eyePos(player), dir = facingDir(player);
+        mesh.position.copy(eye).add(dir.clone().multiplyScalar(0.8));
+        scene.add(mesh);
+        projectiles.push({ mesh, vel: dir.multiplyScalar(30), owner: player,
+          dmg: 10 + player.charge * 20, splash: 0, kind: "powershot" });
+      } else message("Not enough mana for that charge.", 1.4);
+      player.charge = 0;
+    }
+  }
+});
+addEventListener("mousemove", (e) => {
+  if (document.pointerLockElement !== renderer.domElement) return;
+  if (game.state !== "fighting" && game.state !== "countdown") return;
+  player.yaw -= e.movementX * 0.0022;
+  player.pitch = clamp(player.pitch - e.movementY * 0.0022, -1.35, 1.35);
+});
+
+function moveInputDir() {
+  const fwd = new THREE.Vector3(-Math.sin(player.yaw), 0, -Math.cos(player.yaw));
+  const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
+  const dir = new THREE.Vector3();
+  if (keys.w) dir.add(fwd);
+  if (keys.s) dir.sub(fwd);
+  if (keys.d) dir.add(right);
+  if (keys.a) dir.sub(right);
+  return dir.lengthSq() > 0 ? dir.normalize() : dir;
+}
+
+// ---------------------------------------------------------------- bot
+function botChooseSpell() {
+  const elapsed = roundElapsed();
+  const dist = bot.pos.distanceTo(player.pos);
+  const options = SPELLS.filter((s) =>
+    isUnlocked(s, elapsed) && s.mp <= bot.mp && s.effect !== "delayed");
+  if (!options.length) return null;
+  if (bot.hp < 35 && options.some((s) => s.effect === "barrier") && Math.random() < 0.6) {
+    return spellByCombo("E");
+  }
+  if (dist < 4 && Math.random() < 0.5) return spellByCombo("S");
+  const attacks = options.filter((s) =>
+    ["fireball", "frostbite", "meteor", "voidlance", "dragon", "disrupt"].includes(s.effect));
+  const buffs = options.filter((s) => ["haste", "empower", "blink", "quickstep"].includes(s.effect));
+  const pool = Math.random() < 0.72 && attacks.length ? attacks : (buffs.length ? buffs : options);
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+function updateBot(dt) {
+  const t = now();
+  // Face the player.
+  const toPlayer = player.pos.clone().sub(bot.pos);
+  bot.yaw = Math.atan2(-toPlayer.x, -toPlayer.z);
+  bot.pitch = clamp(Math.atan2(0.2, Math.max(1, toPlayer.length())), -0.4, 0.4);
+  if (game.practice) { bot.blocking = false; return; }
+
+  const dist = toPlayer.length();
+  // Movement: keep a duelling distance, minor strafing.
+  if (t > bot.strafeUntil) {
+    bot.strafeDir = Math.random() < 0.5 ? -1 : 1;
+    bot.strafeUntil = t + rand(1.2, 2.6);
+  }
+  const fwd = toPlayer.clone().setY(0).normalize();
+  const side = new THREE.Vector3(-fwd.z, 0, fwd.x).multiplyScalar(bot.strafeDir);
+  let move = side.multiplyScalar(0.55);
+  const wantDist = bot.stance === "weapon" ? 1.8 : 13;
+  if (dist > wantDist + 2) move.add(fwd);
+  else if (dist < wantDist - 2) move.sub(fwd);
+  const speed = 4.6 * (t < bot.hasteUntil ? 1.35 : 1) * (t < bot.slowUntil ? 0.7 : 1);
+  if (!bot.pendingSpell) bot.pos.add(move.normalize().multiplyScalar(speed * dt));
+  clampToArena(bot);
+
+  // Finish a simulated cast: typed at ~0.45s per letter, ~10% typo chance.
+  if (bot.pendingSpell && t >= bot.castEndsAt) {
+    const spell = bot.pendingSpell;
+    bot.pendingSpell = null;
+    bot.casting = false;
+    if (spell.mp <= bot.mp && t >= bot.disruptedUntil) {
+      spendMp(bot, spell.mp);
+      const typo = Math.random() < 0.1;
+      castSpell(bot, spell, typo ? 0.6 : 1, typo ? 5 : 1.5);
+    }
+  }
+
+  if (t < bot.thinkAt || bot.pendingSpell || bot.swapTimer > 0) return;
+  bot.thinkAt = t + rand(0.7, 1.5);
+  bot.blocking = false;
+
+  const roll = Math.random();
+  if (dist < 3.2 && roll < 0.55) {
+    if (bot.stance !== "weapon") { swapStance(bot, "weapon"); return; }
+    meleeAttack(bot);
+  } else if (roll < 0.68 && dist < 16) {
+    // Sometimes raise a shield, especially when hurt.
+    if (bot.stance !== "shield") swapStance(bot, "shield");
+    else bot.blocking = true;
+    bot.thinkAt = t + rand(0.8, 1.6);
+  } else {
+    if (bot.stance !== "wand") { swapStance(bot, "wand"); return; }
+    const spell = botChooseSpell();
+    if (spell && t >= bot.disruptedUntil) {
+      bot.pendingSpell = spell;
+      bot.casting = true;
+      bot.castEndsAt = t + spell.combo.length * 0.45 + 0.3;
+      // Visible ground circle for telegraphed spells while the bot types.
+      if (spell.circle === "visible") {
+        const pos = aimPoint(bot);
+        botCircle.position.set(pos.x, 0.05, pos.z);
+        botCircle.scale.setScalar(spell.effect === "meteor" ? 5 : 3.6);
+        botCircle.visible = true;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- rounds
+function resetFighter(f, x, z, yaw) {
+  Object.assign(f, {
+    hp: 100, mp: 100, stamina: 150, stance: "wand", swapTimer: 0,
+    blocking: false, attackCooldown: 0, hasteUntil: 0, slowUntil: 0,
+    barrierHp: 0, empowered: false, disruptedUntil: 0, delayedFlag: false,
+    casting: false, buffer: "", charge: 0, charging: false, vy: 0, pitch: 0,
+    pendingSpell: null,
+  });
+  f.pos.set(x, 0, z);
+  f.yaw = yaw;
+}
+function clearTransient() {
+  for (const p of projectiles) scene.remove(p.mesh);
+  for (const w of walls) scene.remove(w.mesh);
+  for (const e of effects) scene.remove(e.mesh);
+  projectiles.length = areas.length = walls.length = effects.length = delayedCasts.length = 0;
+  playerCircle.visible = botCircle.visible = false;
+}
+function startRound() {
+  clearTransient();
+  resetFighter(player, 0, 17, 0);
+  resetFighter(bot, 0, -17, Math.PI);
+  bot.weapon = Math.random() < 0.5 ? "sword" : "dagger";
+  bot.shield = Math.random() < 0.5 ? "small" : "big";
+  game.roundTime = 0;
+  game.announced.clear();
+  game.state = "countdown";
+  game.stateTimer = 1.6;
+  announce(`Round ${game.round}`, 1.5);
+}
+function endRound(winner, reason) {
+  if (game.state !== "fighting") return;
+  if (reason === "tie") {
+    announce("Draw — round replayed", 2.4);
+    game.state = "roundEnd";
+    game.stateTimer = 2.6;
+    game.replayRound = true;
+    return;
+  }
+  game.replayRound = false;
+  if (winner === player) game.score.player++; else game.score.bot++;
+  const matchOver = game.score.player >= 2 || game.score.bot >= 2;
+  announce(matchOver
+    ? (winner === player ? "Victory! You win the duel." : "Defeat. The bot wins the duel.")
+    : `${winner.name} takes the round`, 2.6);
+  game.state = matchOver ? "matchEnd" : "roundEnd";
+  game.stateTimer = 3;
+  if (matchOver) {
+    setTimeout(() => {
+      document.exitPointerLock?.();
+      $("overlay").classList.remove("hidden");
+      $("overlay-note").textContent =
+        `Final score: You ${game.score.player} — ${game.score.bot} Bot. Choose a loadout and enter again for a rematch.`;
+      $("start-btn").textContent = "Rematch";
+    }, 2600);
+  }
+}
+
+$("start-btn").addEventListener("click", () => {
+  player.weapon = $("weapon-choice").value;
+  player.shield = $("shield-choice").value;
+  game.practice = $("practice-choice").checked;
+  game.score = { player: 0, bot: 0 };
+  game.round = 1;
+  $("overlay").classList.add("hidden");
+  $("hud").classList.remove("hidden");
+  buildSpellbook();
+  startRound();
+  const lock = renderer.domElement.requestPointerLock?.();
+  if (lock && lock.catch) lock.catch(() => {
+    message("Pointer lock was refused — click the arena to capture the mouse.", 3);
+  });
+});
+renderer.domElement.addEventListener("click", () => {
+  if ((game.state === "fighting" || game.state === "countdown") &&
+      document.pointerLockElement !== renderer.domElement) {
+    renderer.domElement.requestPointerLock?.();
+  }
+});
+document.addEventListener("pointerlockchange", () => {
+  if (!document.pointerLockElement && game.state === "fighting") {
+    game.state = "paused";
+    $("overlay").classList.remove("hidden");
+    $("overlay-note").textContent = "Paused. Press Enter the arena to resume (this restarts the match).";
+    $("start-btn").textContent = "Resume / restart match";
+  }
+});
+
+function buildSpellbook() {
+  const el = $("spellbook");
+  const tiers = [["short", "Short — from the start"], ["medium", "Medium — unlocks 0:20"],
+    ["long", "Long — unlocks 1:00"], ["higher", "Higher-letter — unlocks 2:20"]];
+  el.innerHTML = "<h3>Spellbook (B)</h3>" + tiers.map(([tier, label]) =>
+    `<h3>${label}</h3>` + SPELLS.filter((s) => s.tier === tier).map((s) =>
+      `<div class="spell" data-combo="${s.combo}">
+         <span><span class="combo">${s.combo}</span> ${s.name}</span><span>${s.mp} MP</span>
+       </div><div style="opacity:.75">${s.desc}</div>`).join("")
+  ).join("");
+}
+
+// ---------------------------------------------------------------- per-frame
+function updatePlayer(dt) {
+  const t = now();
+  player.crouch = !!(keys.control || keys.c);
+  const speedBase = 6.2 * (t < player.hasteUntil ? 1.35 : 1) * (t < player.slowUntil ? 0.7 : 1);
+  if (player.casting) {
+    // Slow glide in the previous direction; mouse look stays full speed.
+    player.pos.add(player.glideDir.clone().multiplyScalar(speedBase * 0.35 * dt));
+  } else {
+    let speed = speedBase * (player.crouch ? 0.5 : 1);
+    const sprinting = keys.shift && player.stamina > 0 && !player.charging;
+    if (sprinting) {
+      speed *= 1.55;
+      spendStamina(player, 15 * dt);
+    }
+    if (player.charging) speed *= 0.45;
+    if (player.stance === "shield" && player.shield === "big") speed *= 0.78;
+    const dir = moveInputDir();
+    player.pos.add(dir.multiplyScalar(speed * dt));
+    if (keys[" "] && player.grounded && player.stamina >= 10) {
+      player.vy = 6.4;
+      player.grounded = false;
+      spendStamina(player, 10);
+      keys[" "] = false;
+    }
+  }
+  // Gravity / jump.
+  if (!player.grounded || player.pos.y > 0) {
+    player.vy -= 17 * dt;
+    player.pos.y += player.vy * dt;
+    if (player.pos.y <= 0) { player.pos.y = 0; player.vy = 0; player.grounded = true; }
+  }
+  clampToArena(player);
+
+  // Power-shot charging.
+  if (player.charging) player.charge = clamp(player.charge + dt / 1.4, 0, 1);
+
+  // Buffer dissipation: letters drop one by one over 2s total.
+  if (!player.casting && player.buffer && player.dissipateAt) {
+    const total = player.buffer.replace(/ /g, "").length;
+    const dropEvery = 2 / Math.max(1, total + 1);
+    if (!player._nextDrop) player._nextDrop = player.dissipateAt - 2 + dropEvery;
+    if (t >= player._nextDrop) {
+      player.buffer = player.buffer.slice(0, -1).replace(/ $/, "");
+      player._nextDrop = t + dropEvery;
+      if (!player.buffer) { player.dissipateAt = 0; player._nextDrop = 0; }
+    }
+  } else {
+    player._nextDrop = 0;
+  }
+
+  // Camera + viewmodel.
+  camera.position.copy(eyePos(player));
+  camera.rotation.order = "YXZ";
+  camera.rotation.y = player.yaw;
+  camera.rotation.x = player.pitch;
+  const heldKind = player.stance === "wand" ? "wand"
+    : player.stance === "weapon" ? player.weapon : `${player.shield}shield`;
+  for (const [kind, mesh] of Object.entries(viewHeld)) mesh.visible = kind === heldKind;
+  const vm = viewHeld[heldKind];
+  const swapDip = player.swapTimer > 0 ? Math.sin((0.7 - player.swapTimer) / 0.7 * Math.PI) * 0.35 : 0;
+  const swing = player.swingTimer > 0 ? Math.sin((0.28 - player.swingTimer) / 0.28 * Math.PI) : 0;
+  vm.position.y = (heldKind === "bigshield" ? -0.25 : -0.42) - swapDip + (player.charging ? player.charge * 0.06 : 0);
+  vm.rotation.x = 0.25 - swing * 1.5 + (player.blocking ? -0.35 : 0);
+  if (heldKind === "smallshield" && player.stance === "weapon") {
+    viewHeld.smallshield.visible = true; // small shield pairs with the weapon
+  }
+}
+
+function updateFighterCommon(f, dt) {
+  const t = now();
+  const elapsed = roundElapsed();
+  f.swapTimer = Math.max(0, f.swapTimer - dt);
+  f.swingTimer = Math.max(0, f.swingTimer - dt);
+  // Mana regen after 1s without spending, up to the ladder cap.
+  if (elapsed - f.lastSpendAt > 1) {
+    f.mp = Math.min(manaCapAt(elapsed), f.mp + 6 * dt);
+  }
+  // Stamina regen bands after 1s.
+  if (elapsed - f.lastStaminaSpendAt > 1 && f.stamina < 150) {
+    const rate = f.stamina > 100 ? 30 : f.stamina >= 50 ? 20 : 12;
+    f.stamina = Math.min(150, f.stamina + rate * dt);
+  }
+  if (f.barrierUntil && t > f.barrierUntil) f.barrierHp = 0;
+}
+
+function updateProjectiles(dt) {
+  for (let i = projectiles.length - 1; i >= 0; i--) {
+    const p = projectiles[i];
+    p.mesh.position.add(p.vel.clone().multiplyScalar(dt));
+    spawnParticles(p.mesh.position, p.kind === "fireball" ? 0xff7a2e : 0xaad4ff, 1, 0.6, 0.3, 0.07);
+    const foe = opponentOf(p.owner);
+    let dead = p.mesh.position.y < 0.1 || p.mesh.position.length() > ARENA_R + 4;
+    if (!dead && p.mesh.position.distanceTo(eyePos(foe)) < 0.95) {
+      applyDamage(foe, p.dmg, p.owner.pos, p.owner);
+      dead = true;
+    }
+    if (!dead) {
+      for (const w of walls) {
+        if (p.mesh.position.distanceTo(w.pos.clone().setY(1.6)) < 2.2) {
+          w.hp -= p.dmg; dead = true; break;
+        }
+      }
+    }
+    if (dead) {
+      if (p.splash) {
+        spawnParticles(p.mesh.position, 0xff7a2e, 34, 7, 0.7, 0.12);
+        if (p.mesh.position.distanceTo(eyePos(foe)) < 3.6) {
+          applyDamage(foe, p.splash, p.mesh.position, p.owner);
+        }
+      }
+      scene.remove(p.mesh);
+      projectiles.splice(i, 1);
+    }
+  }
+}
+
+function updateAreasAndEffects() {
+  const t = now();
+  for (let i = areas.length - 1; i >= 0; i--) {
+    const a = areas[i];
+    if (t < a.at) continue;
+    areas.splice(i, 1);
+    const foe = opponentOf(a.owner);
+    if (a.kind === "dragonTick") {
+      const toFoe = eyePos(foe).sub(a.eye);
+      const along = toFoe.dot(a.dir);
+      if (along > 0 && along < 13) {
+        const closest = a.eye.clone().add(a.dir.clone().multiplyScalar(along));
+        if (closest.distanceTo(eyePos(foe)) < 2.6) applyDamage(foe, a.dmg, a.eye, a.owner);
+      }
+      continue;
+    }
+    const isMeteor = a.kind === "meteor";
+    spawnParticles(a.pos.clone().setY(0.6), isMeteor ? 0xff7a2e : 0xaad4ff,
+      isMeteor ? 60 : 40, isMeteor ? 10 : 6, 0.9, 0.14);
+    const disc = new THREE.Mesh(new THREE.CircleGeometry(a.radius, 32),
+      new THREE.MeshBasicMaterial({ color: isMeteor ? 0xff7a2e : 0x7ab8ff,
+        transparent: true, opacity: 0.45, depthWrite: false }));
+    disc.rotation.x = -Math.PI / 2;
+    disc.position.set(a.pos.x, 0.06, a.pos.z);
+    flashMesh(disc, 0.45);
+    if (foe.pos.distanceTo(a.pos) < a.radius) {
+      applyDamage(foe, a.dmg, a.pos, a.owner);
+      if (a.kind === "frostbite") foe.slowUntil = t + 3;
+    }
+    if (a.owner.pos.distanceTo(a.pos) < a.radius * 0.7 && isMeteor) {
+      applyDamage(a.owner, a.dmg * 0.4, a.pos, a.owner); // standing in your own meteor hurts
+    }
+  }
+  for (let i = walls.length - 1; i >= 0; i--) {
+    if (t > walls[i].until || walls[i].hp <= 0) {
+      spawnParticles(walls[i].pos.clone().setY(1.4), 0x9a8f7d, 26, 5, 0.7);
+      scene.remove(walls[i].mesh);
+      walls.splice(i, 1);
+    }
+  }
+  for (let i = delayedCasts.length - 1; i >= 0; i--) {
+    if (t >= delayedCasts[i].at) {
+      const d = delayedCasts.splice(i, 1)[0];
+      // Aims where the caster aims at release; death does not cancel it.
+      castSpell(d.owner, d.spell, d.damageScale, d.aimErrorDeg);
+    }
+  }
+  for (let i = effects.length - 1; i >= 0; i--) {
+    const e = effects[i];
+    if (t > e.until) {
+      scene.remove(e.mesh);
+      effects.splice(i, 1);
+      continue;
+    }
+    if (e.vels) {
+      const pos = e.mesh.geometry.attributes.position;
+      for (let j = 0; j < e.vels.length; j++) {
+        e.vels[j].y += (e.gravity || 0) * 0.016;
+        pos.setXYZ(j,
+          pos.getX(j) + e.vels[j].x * 0.016,
+          Math.max(0.05, pos.getY(j) + e.vels[j].y * 0.016),
+          pos.getZ(j) + e.vels[j].z * 0.016);
+      }
+      pos.needsUpdate = true;
+    }
+    if (e.grow) e.mesh.scale.multiplyScalar(1 + e.grow * 0.016);
+  }
+}
+
+function updateBotModel() {
+  botGroup.position.copy(bot.pos);
+  botGroup.rotation.y = bot.yaw + Math.PI;
+  const heldKind = bot.stance === "wand" ? "wand"
+    : bot.stance === "weapon" ? bot.weapon : `${bot.shield}shield`;
+  for (const [kind, mesh] of Object.entries(botHeld)) mesh.visible = kind === heldKind;
+  if (bot.stance === "weapon" && bot.shield === "small") botHeld.smallshield.visible = true;
+  const swing = bot.swingTimer > 0 ? Math.sin((0.28 - bot.swingTimer) / 0.28 * Math.PI) : 0;
+  botHeld[heldKind].rotation.x = -swing * 1.6 + (bot.blocking ? -0.5 : 0);
+  if (!bot.pendingSpell) botCircle.visible = false;
+}
+
+function updateGroundCircle() {
+  // Show the player's circle while an area spell is the current match.
+  let show = false;
+  if (player.casting && player.buffer) {
+    const segments = player.buffer.split(" ").filter(Boolean);
+    const current = segments[segments.length - 1];
+    const r = current ? matchSpell(current, roundElapsed(), () => 0) : null;
+    if (r && r.spell && ["frostbite", "meteor", "earthwall"].includes(r.spell.effect)) {
+      const pos = aimPoint(player, r.spell.effect === "earthwall" ? 14 : 42);
+      playerCircle.position.set(pos.x, 0.05, pos.z);
+      playerCircle.scale.setScalar(
+        r.spell.effect === "meteor" ? 5 : r.spell.effect === "frostbite" ? 3.6 : 2.6);
+      show = true;
+    }
+  }
+  playerCircle.visible = show;
+}
+
+function updateHud() {
+  const elapsed = roundElapsed();
+  const remaining = Math.max(0, ROUND_SECONDS - elapsed);
+  $("timer").textContent =
+    `${Math.floor(remaining / 60)}:${String(Math.floor(remaining % 60)).padStart(2, "0")}`;
+  $("score").textContent = `You ${game.score.player} — ${game.score.bot} Bot`;
+  $("roundlabel").textContent = game.practice ? "Practice" : `Round ${game.round}`;
+  $("hp-fill").style.width = `${player.hp}%`;
+  $("hp-num").textContent = `${Math.ceil(player.hp)} / 100`;
+  $("mp-fill").style.width = `${(player.mp / manaCapAt(elapsed)) * 100}%`;
+  $("mp-num").textContent = `${Math.floor(player.mp)} / ${manaCapAt(elapsed)}`;
+  $("st-fill").style.width = `${(player.stamina / 150) * 100}%`;
+  $("st-num").textContent = `${Math.floor(player.stamina)} / 150`;
+  const stanceName = { wand: "Wand [1]", weapon: `${player.weapon} [2]`,
+    shield: `${player.shield} shield [3]` }[player.stance];
+  $("stance").textContent =
+    `Stance: ${stanceName}${player.swapTimer > 0 ? " (swapping…)" : ""}` +
+    `${player.empowered ? " · Empowered" : ""}${player.barrierHp > 0 ? ` · Barrier ${Math.ceil(player.barrierHp)}` : ""}` +
+    `${player.charging ? ` · Charging ${Math.round(player.charge * 100)}%` : ""}` +
+    `${delayedCasts.some((d) => d.owner === player) ? " · Delayed spell pending" : ""}`;
+  $("bot-hp").textContent = `Bot HP: ${Math.ceil(bot.hp)}${bot.casting ? " · casting…" : ""}`;
+
+  // Buffer with per-segment quality colours.
+  const bufferEl = $("buffer");
+  if (player.buffer) {
+    bufferEl.innerHTML = player.buffer.split("").map((ch, i, arr) => {
+      if (ch === " ") return `<span class="q-space">␣</span>`;
+      const segStart = arr.lastIndexOf(" ", i) + 1;
+      const segEnd = arr.indexOf(" ", i) === -1 ? arr.length : arr.indexOf(" ", i);
+      const seg = arr.slice(segStart, segEnd).join("");
+      return `<span class="q-${bufferQuality(seg, elapsed)}">${ch}</span>`;
+    }).join("");
+    const { results, totalMp } = evaluateBuffer(player.buffer, elapsed, () => 0);
+    $("buffer-hint").textContent = results.map((r) =>
+      r.spell ? `${r.spell.name}${r.status === "locked" ? " (locked)" : ""}` : r.status
+    ).join(" → ") + ` · ${totalMp} MP`;
+  } else {
+    bufferEl.innerHTML = "";
+    $("buffer-hint").textContent = player.casting ? "type a spell…" : "";
+  }
+
+  // Spellbook locked shading.
+  document.querySelectorAll("#spellbook .spell").forEach((el) => {
+    const spell = spellByCombo(el.dataset.combo);
+    el.classList.toggle("locked", !isUnlocked(spell, elapsed));
+  });
+}
+
+function checkUnlockAnnouncements() {
+  const elapsed = roundElapsed();
+  for (const [tier, label] of [["medium", "Medium spells unlocked!"],
+      ["long", "Long spells unlocked!"], ["higher", "Higher-letter spells unlocked!"]]) {
+    if (elapsed >= unlockTimeForTier(tier) && !game.announced.has(tier)) {
+      game.announced.add(tier);
+      announce(label, 2.2);
+    }
+  }
+}
+
+function frame() {
+  requestAnimationFrame(frame);
+  const t = now();
+  const dt = clamp((performance.now() - game.lastTime) / 1000, 0, 0.05);
+  game.lastTime = performance.now();
+
+  if (game.state === "countdown") {
+    game.stateTimer -= dt;
+    updatePlayer(dt);
+    if (game.stateTimer <= 0) {
+      game.state = "fighting";
+      announce("Fight!", 1.1);
+    }
+  } else if (game.state === "fighting") {
+    game.roundTime += dt;
+    updatePlayer(dt);
+    updateBot(dt);
+    updateFighterCommon(player, dt);
+    updateFighterCommon(bot, dt);
+    updateProjectiles(dt);
+    updateAreasAndEffects();
+    checkUnlockAnnouncements();
+    if (game.roundTime >= ROUND_SECONDS) {
+      if (player.hp === bot.hp) endRound(null, "tie");
+      else endRound(player.hp > bot.hp ? player : bot, "timeout");
+    }
+  } else if (game.state === "roundEnd") {
+    game.stateTimer -= dt;
+    updateAreasAndEffects();
+    if (game.stateTimer <= 0) {
+      if (!game.replayRound) game.round++;
+      startRound();
+    }
+  } else if (game.state === "menu" || game.state === "matchEnd") {
+    for (const mesh of Object.values(viewHeld)) mesh.visible = false;
+    // Slow orbit of the arena behind the menu.
+    const a = t * 0.07;
+    camera.position.set(Math.cos(a) * 34, 15, Math.sin(a) * 34);
+    camera.lookAt(0, 2, 0);
+    botGroup.position.set(0, 0, -17);
+    botGroup.rotation.y = Math.PI;
+  }
+  if (game.state !== "menu") {
+    updateBotModel();
+    updateGroundCircle();
+    updateHud();
+  }
+  renderer.render(scene, camera);
+}
+
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+buildSpellbook();
+frame();
