@@ -115,3 +115,23 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: #1a140d;
 #start-btn:hover { filter: brightness(1.1); }
 #controls-summary { margin-top: 20px; font-size: 13.5px; line-height: 1.65; color: #cbb98a; }
 #overlay-note { margin-top: 14px; font-size: 15px; color: #ffb84d; min-height: 20px; }
+
+/* ---------- Pause overlay ---------- */
+#pause-overlay { position: fixed; inset: 0; z-index: 11; display: flex;
+  align-items: center; justify-content: center;
+  background: radial-gradient(ellipse at center, rgba(30, 20, 10, 0.45), rgba(10, 6, 3, 0.85)); }
+#pause-panel { width: min(460px, 92vw); text-align: center;
+  background: linear-gradient(180deg, #3a2a16, #2a1e0f);
+  border: 3px solid #8a6d3b; border-radius: 12px; padding: 28px 34px;
+  box-shadow: 0 12px 50px rgba(0,0,0,0.8); }
+#pause-panel h1 { font-size: 40px; letter-spacing: 4px; color: #ffd97a;
+  text-shadow: 0 3px 0 #6d5527, 0 6px 18px #000; margin-bottom: 10px; }
+#pause-buttons { display: flex; flex-direction: column; gap: 10px; margin-top: 6px; }
+#pause-buttons button { font-family: inherit; font-size: 18px; font-weight: bold;
+  letter-spacing: 1px; padding: 11px 30px; cursor: pointer; color: #2a1e0f;
+  background: linear-gradient(180deg, #ffd97a, #c9a13b);
+  border: 2px solid #6d5527; border-radius: 8px; }
+#pause-buttons button:hover { filter: brightness(1.1); }
+#pause-buttons #restart-btn, #pause-buttons #quit-btn {
+  background: linear-gradient(180deg, #e8d9ae, #b39b5e); }
+#pause-note { margin-top: 14px; font-size: 15px; color: #ffb84d; min-height: 20px; }

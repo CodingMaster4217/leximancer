@@ -8,6 +8,9 @@ import {
 import {
   pushOutOfCircles, segmentBlockedByCircles, lineOfSightBlocked, clampDash,
 } from "./collision.js";
+import {
+  BOT_TUNING, chooseBotAction, botActionBuffer, botTypingSeconds, botTypoOverrides,
+} from "./bot.js";
 
 const $ = (id) => document.getElementById(id);
 const ARENA_R = 28;
@@ -455,7 +458,8 @@ function makeFighter(isBot) {
     casting: false, buffer: "", dissipateAt: 0, glideDir: new THREE.Vector3(),
     charge: 0, charging: false,
     // bot brain
-    thinkAt: 0, castEndsAt: 0, pendingSpell: null, strafeDir: 1, strafeUntil: 0,
+    thinkAt: 0, castEndsAt: 0, pendingCast: null, strafeDir: 1, strafeUntil: 0,
+    delayedReadyAt: 0, powerReadyAt: 0, targetCharge: 0,
   };
 }
 const player = makeFighter(false);
@@ -465,7 +469,26 @@ const game = {
   state: "menu", // menu | countdown | fighting | roundEnd | matchEnd | paused
   practice: false, round: 1, score: { player: 0, bot: 0 },
   roundTime: 0, stateTimer: 0, announced: new Set(), lastTime: performance.now(),
+  pausedFrom: null, // state to return to on resume
 };
+
+// Virtual game clock: every gameplay timestamp (buffs, dissipation, delayed
+// casts, bot think/cast times, effect lifetimes) reads now(), so freezing
+// now() during pause freezes the whole round exactly where it left off.
+const clock = { pausedTotal: 0, pausedAt: null }; // pausedAt: wall seconds
+function now() {
+  const wall = performance.now() / 1000;
+  return (clock.pausedAt ?? wall) - clock.pausedTotal;
+}
+function freezeClock() {
+  if (clock.pausedAt === null) clock.pausedAt = performance.now() / 1000;
+}
+function unfreezeClock() {
+  if (clock.pausedAt !== null) {
+    clock.pausedTotal += performance.now() / 1000 - clock.pausedAt;
+    clock.pausedAt = null;
+  }
+}
 
 // Bot low-poly model.
 const botGroup = new THREE.Group();
@@ -550,6 +573,7 @@ const areas = [];       // {at, pos, radius, dmg, owner, kind, scale}
 const walls = [];       // {mesh, hp, until, pos, r, bornAt}
 const effects = [];     // {mesh, until, grow, vels, fade, spin, vel, update}
 const delayedCasts = []; // {at, owner, spell, damageScale, aimErrorDeg}
+const pendingChainCasts = []; // {at, doCast} second chain segment, game-clock timed
 const MAX_PARTICLES = 2600;
 
 const SPELL_COLORS = {
@@ -706,7 +730,13 @@ chargeGlow.position.set(0.42, -0.18, -0.95);
 chargeGlow.visible = false;
 camera.add(chargeGlow);
 
-function now() { return performance.now() / 1000; }
+// Same telegraph for the bot, in world space at its wand, so a charging
+// power shot can be read and dodged/blocked like the player's.
+const botChargeGlow = new THREE.Mesh(new THREE.SphereGeometry(0.14, 12, 10),
+  new THREE.MeshBasicMaterial({ color: 0xaad4ff, transparent: true, opacity: 0.9, depthWrite: false }));
+botChargeGlow.visible = false;
+scene.add(botChargeGlow);
+
 function roundElapsed() { return game.state === "fighting" ? game.roundTime : 0; }
 
 // ---------------------------------------------------------------- combat
@@ -926,10 +956,11 @@ function castSpell(f, spell, damageScale = 1, aimErrorDeg = 0) {
         if (f === player) message("Disrupt blocked by a pillar.", 1.4);
         break;
       }
-      const wasCasting = foe.casting || (foe.isBot && foe.pendingSpell);
+      const wasCasting = foe.casting || (foe.isBot && foe.pendingCast);
       foe.disruptedUntil = t + 1.5;
       foe.buffer = ""; foe.casting = false;
-      if (foe.isBot) foe.pendingSpell = null;
+      foe.charging = false; foe.charge = 0; // a charged power shot is lost too
+      if (foe.isBot) foe.pendingCast = null;
       if (wasCasting) foe.delayedFlag = false;
       // Shatter sparks around the target's head/hands.
       for (let i = 0; i < 8; i++) {
@@ -1061,7 +1092,9 @@ function castSpell(f, spell, damageScale = 1, aimErrorDeg = 0) {
   clampToArena(f);
 }
 
-function fireBuffer(f) {
+// typoOverrides (bot only): per-segment {damageScale, aimErrorDeg} | null,
+// simulating the bot's typing mistakes without changing its spell choice.
+function fireBuffer(f, typoOverrides = null) {
   const buffer = f.buffer;
   f.buffer = "";
   f.casting = false;
@@ -1073,7 +1106,7 @@ function fireBuffer(f) {
   }
   spendMp(f, totalMp);
   let delay = 0;
-  for (const r of results) {
+  results.forEach((r, segmentIndex) => {
     if (r.status === "locked") {
       if (Math.random() < 0.85) {
         f.hp = Math.max(0, f.hp - 10);
@@ -1082,11 +1115,11 @@ function fireBuffer(f) {
         if (f === player) message(`${r.spell.name} is still locked — backlash!`, 2);
         if (f.hp <= 0) endRound(opponentOf(f), "backlash");
       } else if (f === player) message(`${r.spell.name} is still locked.`, 1.6);
-      continue;
+      return;
     }
     if (r.status === "fizzle") {
       if (f === player) message("The spell fizzles (short spells must be exact).", 1.6);
-      continue;
+      return;
     }
     if (r.status === "backfire") {
       if (Math.random() < 0.8) {
@@ -1096,23 +1129,53 @@ function fireBuffer(f) {
         if (f === player) message("Backfire! The mangled spell hurts you.", 2);
         if (f.hp <= 0) endRound(opponentOf(f), "backfire");
       } else if (f === player) message("The mangled spell collapses harmlessly.", 1.6);
-      continue;
+      return;
     }
     const spell = r.spell;
+    const typo = typoOverrides?.[segmentIndex];
+    const damageScale = typo ? typo.damageScale : r.damageScale;
+    const aimErrorDeg = typo ? typo.aimErrorDeg : r.aimErrorDeg;
     const doCast = () => {
       if (game.state !== "fighting") return;
       if (spell.effect !== "delayed" && f.delayedFlag) {
         f.delayedFlag = false;
         delayedCasts.push({ at: now() + 5, owner: f, spell,
-          damageScale: r.damageScale, aimErrorDeg: r.aimErrorDeg });
+          damageScale, aimErrorDeg });
         if (f === player) message(`${spell.name} will release in 5 seconds…`, 2);
       } else {
-        castSpell(f, spell, r.damageScale, r.aimErrorDeg);
+        castSpell(f, spell, damageScale, aimErrorDeg);
       }
     };
-    if (delay > 0) setTimeout(doCast, delay * 1000); else doCast();
+    // Game-clock queue, not setTimeout, so pausing mid-chain freezes the
+    // second segment instead of dropping or firing it during the pause.
+    if (delay > 0) pendingChainCasts.push({ at: now() + delay, doCast });
+    else doCast();
     delay += 0.55; // pause between chained casts to adjust aim
+  });
+}
+
+// Shared by player and bot: charge 0..1 costs 10..40 MP (10%-40% of the
+// 100 base pool) and scales damage 10..30.
+function firePowerShot(f) {
+  const mpCost = 10 + f.charge * 30;
+  if (f.mp < mpCost) {
+    if (f === player) message("Not enough mana for that charge.", 1.4);
+    f.charge = 0;
+    return;
   }
+  spendMp(f, mpCost);
+  const mesh = new THREE.Group();
+  mesh.add(new THREE.Mesh(new THREE.SphereGeometry(0.2 + f.charge * 0.22, 10, 8),
+    new THREE.MeshBasicMaterial({ color: 0xd6ecff })));
+  mesh.add(new THREE.Mesh(new THREE.SphereGeometry(0.34 + f.charge * 0.3, 10, 8),
+    new THREE.MeshBasicMaterial({ color: 0x7ab8ff, transparent: true, opacity: 0.35, depthWrite: false })));
+  const eye = eyePos(f), dir = facingDir(f);
+  spawnBurst(eye.clone().add(dir.clone().multiplyScalar(0.8)), 0xaad4ff, 12, 3, 0.35);
+  mesh.position.copy(eye).add(dir.clone().multiplyScalar(0.8));
+  scene.add(mesh);
+  projectiles.push({ mesh, vel: dir.multiplyScalar(30), owner: f,
+    dmg: 10 + f.charge * 20, splash: 0, kind: "powershot" });
+  f.charge = 0;
 }
 
 function meleeAttack(f) {
@@ -1174,6 +1237,15 @@ addEventListener("keydown", (e) => {
   if ([" ", "control"].includes(k) || e.key === " ") e.preventDefault();
   keys[k] = true;
   const freshCastKey = castKeyGuard.keyDown(k, { repeat: e.repeat });
+  if ((e.key === "Escape" || e.key === "Enter") && game.state === "paused" && !e.repeat) {
+    tryResume();
+    return;
+  }
+  if (e.key === "Escape" && (game.state === "fighting" || game.state === "countdown")) {
+    pauseGame();
+    document.exitPointerLock?.();
+    return;
+  }
   if (game.state !== "fighting") return;
 
   if (k === "b" && !e.repeat) { $("spellbook").classList.toggle("hidden"); return; }
@@ -1257,42 +1329,28 @@ addEventListener("mousedown", (e) => {
       fireBuffer(player);
     } else if (player.stance === "wand") {
       if (player.buffer.trim()) { /* leftover buffer: fire it */ fireBuffer(player); }
-      else { player.charging = true; player.charge = 0; }
+      else if (!player.charging) { player.charging = true; player.charge = 0; }
     } else {
       meleeAttack(player);
     }
   }
 });
 addEventListener("mouseup", (e) => {
+  if (e.button === 2) rightHeld = false;
+  if (e.button === 0) leftHeld = false;
+  // While paused (or in menus) releases must not fire anything: casting,
+  // buffer and charge stay frozen exactly as they were.
+  if (game.state !== "fighting") return;
   if (e.button === 2) {
-    rightHeld = false;
     player.blocking = false;
     if (player.casting) {
       player.casting = false;
       if (player.buffer.trim()) player.dissipateAt = now() + 2;
     }
   }
-  if (e.button === 0) {
-    leftHeld = false;
-    if (player.charging) {
-      player.charging = false;
-      const mpCost = 10 + player.charge * 30; // 10% -> 40% of the 100 base pool
-      if (player.mp >= mpCost) {
-        spendMp(player, mpCost);
-        const mesh = new THREE.Group();
-        mesh.add(new THREE.Mesh(new THREE.SphereGeometry(0.2 + player.charge * 0.22, 10, 8),
-          new THREE.MeshBasicMaterial({ color: 0xd6ecff })));
-        mesh.add(new THREE.Mesh(new THREE.SphereGeometry(0.34 + player.charge * 0.3, 10, 8),
-          new THREE.MeshBasicMaterial({ color: 0x7ab8ff, transparent: true, opacity: 0.35, depthWrite: false })));
-        spawnBurst(eyePos(player).add(facingDir(player).multiplyScalar(0.8)), 0xaad4ff, 12, 3, 0.35);
-        const eye = eyePos(player), dir = facingDir(player);
-        mesh.position.copy(eye).add(dir.clone().multiplyScalar(0.8));
-        scene.add(mesh);
-        projectiles.push({ mesh, vel: dir.multiplyScalar(30), owner: player,
-          dmg: 10 + player.charge * 20, splash: 0, kind: "powershot" });
-      } else message("Not enough mana for that charge.", 1.4);
-      player.charge = 0;
-    }
+  if (e.button === 0 && player.charging) {
+    player.charging = false;
+    firePowerShot(player);
   }
 });
 addEventListener("mousemove", (e) => {
@@ -1314,23 +1372,6 @@ function moveInputDir() {
 }
 
 // ---------------------------------------------------------------- bot
-function botChooseSpell() {
-  const elapsed = roundElapsed();
-  const dist = bot.pos.distanceTo(player.pos);
-  const options = SPELLS.filter((s) =>
-    isUnlocked(s, elapsed) && s.mp <= bot.mp && s.effect !== "delayed");
-  if (!options.length) return null;
-  if (bot.hp < 35 && options.some((s) => s.effect === "barrier") && Math.random() < 0.6) {
-    return spellByCombo("E");
-  }
-  if (dist < 4 && Math.random() < 0.5) return spellByCombo("S");
-  const attacks = options.filter((s) =>
-    ["fireball", "frostbite", "meteor", "voidlance", "dragon", "disrupt"].includes(s.effect));
-  const buffs = options.filter((s) => ["haste", "empower", "blink", "quickstep"].includes(s.effect));
-  const pool = Math.random() < 0.72 && attacks.length ? attacks : (buffs.length ? buffs : options);
-  return pool[Math.floor(Math.random() * pool.length)];
-}
-
 function updateBot(dt) {
   const t = now();
   // Face the player.
@@ -1361,23 +1402,37 @@ function updateBot(dt) {
       move.add(away.multiplyScalar(1.1)).add(tangent.multiplyScalar(0.9));
     }
   }
-  const speed = 4.6 * (t < bot.hasteUntil ? 1.35 : 1) * (t < bot.slowUntil ? 0.7 : 1);
-  if (!bot.pendingSpell) bot.pos.add(move.normalize().multiplyScalar(speed * dt));
+  const speed = 4.6 * (t < bot.hasteUntil ? 1.35 : 1) * (t < bot.slowUntil ? 0.7 : 1)
+    * (bot.charging ? 0.45 : 1); // charging slows the bot, same as the player
+  if (!bot.pendingCast) bot.pos.add(move.normalize().multiplyScalar(speed * dt));
   clampToArena(bot);
 
-  // Finish a simulated cast: typed at ~0.45s per letter, ~10% typo chance.
-  if (bot.pendingSpell && t >= bot.castEndsAt) {
-    const spell = bot.pendingSpell;
-    bot.pendingSpell = null;
+  // Finish a simulated cast: typed at ~0.45s per letter, ~10% typo chance
+  // per segment. The buffer goes through fireBuffer, so chains, summed MP
+  // and Delayed Casting (AWD arms, next spell queues for +5s) are the real
+  // mechanics, not a bot-only shortcut.
+  if (bot.pendingCast && t >= bot.castEndsAt) {
+    const action = bot.pendingCast;
+    bot.pendingCast = null;
     bot.casting = false;
-    if (spell.mp <= bot.mp && t >= bot.disruptedUntil) {
-      spendMp(bot, spell.mp);
-      const typo = Math.random() < 0.1;
-      castSpell(bot, spell, typo ? 0.6 : 1, typo ? 5 : 1.5);
+    botCircle.visible = false;
+    if (t >= bot.disruptedUntil) {
+      bot.buffer = botActionBuffer(action);
+      fireBuffer(bot, botTypoOverrides(action));
     }
   }
 
-  if (t < bot.thinkAt || bot.pendingSpell || bot.swapTimer > 0) return;
+  // Power shot: charge grows at the player's rate, then fires.
+  if (bot.charging) {
+    bot.charge = clamp(bot.charge + dt / 1.4, 0, 1);
+    if (bot.charge >= bot.targetCharge) {
+      bot.charging = false;
+      if (t >= bot.disruptedUntil) firePowerShot(bot);
+      else bot.charge = 0;
+    }
+  }
+
+  if (t < bot.thinkAt || bot.pendingCast || bot.charging || bot.swapTimer > 0) return;
   bot.thinkAt = t + rand(0.7, 1.5);
   bot.blocking = false;
 
@@ -1392,18 +1447,41 @@ function updateBot(dt) {
     bot.thinkAt = t + rand(0.8, 1.6);
   } else {
     if (bot.stance !== "wand") { swapStance(bot, "wand"); return; }
-    const spell = botChooseSpell();
-    if (spell && t >= bot.disruptedUntil) {
-      bot.pendingSpell = spell;
-      bot.casting = true;
-      bot.castEndsAt = t + spell.combo.length * 0.45 + 0.3;
-      // Visible ground circle for telegraphed spells while the bot types.
-      if (spell.circle === "visible") {
-        const pos = aimPoint(bot);
-        botCircle.position.set(pos.x, 0.05, pos.z);
-        botCircle.scale.setScalar(spell.effect === "meteor" ? 5 : 3.6);
-        botCircle.visible = true;
-      }
+    if (t < bot.disruptedUntil) return;
+    const action = chooseBotAction({
+      elapsed: roundElapsed(), dist,
+      botHp: bot.hp, botMp: bot.mp, playerHp: player.hp,
+      playerCasting: player.casting || !!player.buffer.trim(),
+      botEmpowered: bot.empowered,
+      botBarrierUp: bot.barrierHp > 0 && t < bot.barrierUntil,
+      botHasted: t < bot.hasteUntil,
+      delayedReady: t >= bot.delayedReadyAt && !bot.delayedFlag &&
+        !delayedCasts.some((d) => d.owner === bot),
+      powerShotReady: t >= bot.powerReadyAt,
+    });
+    if (!action) return; // nothing sensible: regen and reposition
+    if (action.kind === "powershot") {
+      bot.charging = true;
+      bot.charge = 0;
+      bot.targetCharge = action.charge;
+      bot.powerReadyAt = t + BOT_TUNING.powerShotCooldownSeconds;
+      return;
+    }
+    if (action.kind === "delayed") {
+      bot.delayedReadyAt = t + BOT_TUNING.delayedCooldownSeconds;
+    }
+    bot.pendingCast = action;
+    bot.casting = true;
+    bot.castEndsAt = t + botTypingSeconds(action);
+    // Visible ground circle for telegraphed spells while the bot types
+    // (the payload segment, for chains). Motes never reveal the combo.
+    const telegraphed = [...action.spells].reverse()
+      .find((spell) => spell.circle === "visible");
+    if (telegraphed) {
+      const pos = aimPoint(bot);
+      botCircle.position.set(pos.x, 0.05, pos.z);
+      botCircle.scale.setScalar(telegraphed.effect === "meteor" ? 5 : 3.6);
+      botCircle.visible = true;
     }
   }
 }
@@ -1415,7 +1493,7 @@ function resetFighter(f, x, z, yaw) {
     blocking: false, attackCooldown: 0, hasteUntil: 0, slowUntil: 0,
     barrierHp: 0, empowered: false, disruptedUntil: 0, delayedFlag: false,
     casting: false, buffer: "", charge: 0, charging: false, vy: 0, pitch: 0,
-    pendingSpell: null,
+    pendingCast: null, delayedReadyAt: 0, powerReadyAt: 0, targetCharge: 0,
   });
   f.pos.set(x, 0, z);
   f.yaw = yaw;
@@ -1429,7 +1507,9 @@ function clearTransient() {
     fx.empowerRing.visible = fx.delayedMarker.visible = false;
   }
   chargeGlow.visible = false;
+  botChargeGlow.visible = false;
   projectiles.length = areas.length = walls.length = effects.length = delayedCasts.length = 0;
+  pendingChainCasts.length = 0;
   playerCircle.visible = botCircle.visible = false;
 }
 function startRound() {
@@ -1495,13 +1575,93 @@ renderer.domElement.addEventListener("click", () => {
   }
 });
 document.addEventListener("pointerlockchange", () => {
-  if (!document.pointerLockElement && game.state === "fighting") {
-    game.state = "paused";
-    $("overlay").classList.remove("hidden");
-    $("overlay-note").textContent = "Paused. Press Enter the arena to resume (this restarts the match).";
-    $("start-btn").textContent = "Resume / restart match";
+  if (document.pointerLockElement === renderer.domElement) {
+    if (game.state === "paused" && resumePending) resumeGame();
+  } else if (game.state === "fighting" || game.state === "countdown") {
+    pauseGame(); // Esc, Alt-Tab, or any other pointer-lock loss mid-round
   }
 });
+// ---------------------------------------------------------------- pause
+// Esc exits pointer lock (browser behaviour) and any pointer-lock loss
+// mid-round pauses: the game clock freezes, so round timer, bot, projectiles,
+// delayed/chain casts, dissipation and regen all hold exactly. Resume only
+// unfreezes once pointer lock is actually re-acquired; browsers refuse
+// re-lock for ~1.25s after an Esc exit, so a refused Resume just asks for
+// another click instead of running the round without mouse control.
+let resumePending = false;
+
+function requestPointerLock(onRefused) {
+  try {
+    const lock = renderer.domElement.requestPointerLock?.();
+    if (lock && lock.catch) lock.catch(onRefused);
+  } catch { onRefused(); }
+}
+
+function pauseGame() {
+  if (game.state !== "fighting" && game.state !== "countdown") return;
+  game.pausedFrom = game.state;
+  game.state = "paused";
+  freezeClock();
+  player.blocking = false;
+  resumePending = false;
+  $("pause-note").textContent = "";
+  $("pause-overlay").classList.remove("hidden");
+  updateHud();
+}
+
+function resumeGame() {
+  if (game.state !== "paused") return;
+  resumePending = false;
+  $("pause-overlay").classList.add("hidden");
+  unfreezeClock();
+  game.state = game.pausedFrom || "fighting";
+  game.pausedFrom = null;
+  game.lastTime = performance.now(); // no dt jump on the first resumed frame
+}
+
+function tryResume() {
+  if (game.state !== "paused") return;
+  if (document.pointerLockElement === renderer.domElement) { resumeGame(); return; }
+  resumePending = true;
+  $("pause-note").textContent = "Capturing the mouse…";
+  requestPointerLock(() => {
+    resumePending = false;
+    $("pause-note").textContent =
+      "The browser needs a moment after Esc — click Resume again.";
+  });
+}
+
+$("resume-btn").addEventListener("click", tryResume);
+$("restart-btn").addEventListener("click", () => {
+  if (game.state !== "paused") return;
+  resumePending = false;
+  $("pause-overlay").classList.add("hidden");
+  unfreezeClock();
+  game.pausedFrom = null;
+  game.score = { player: 0, bot: 0 };
+  game.round = 1;
+  buildSpellbook();
+  startRound();
+  requestPointerLock(() => pauseGame());
+});
+$("quit-btn").addEventListener("click", () => {
+  if (game.state !== "paused") return;
+  resumePending = false;
+  $("pause-overlay").classList.add("hidden");
+  unfreezeClock();
+  game.pausedFrom = null;
+  clearTransient();
+  clearHitIndicator();
+  game.state = "menu";
+  game.score = { player: 0, bot: 0 };
+  game.round = 1;
+  $("hud").classList.add("hidden");
+  $("overlay").classList.remove("hidden");
+  $("overlay-note").textContent = "";
+  $("start-btn").textContent = "Enter the arena";
+  document.exitPointerLock?.();
+});
+
 
 function buildSpellbook() {
   const el = $("spellbook");
@@ -1788,12 +1948,14 @@ function updatePersistentFx(dt) {
     let castCount = 0;
     if (f === player && player.casting) {
       castCount = player.buffer.replace(/ /g, "").length;
-    } else if (f === bot && bot.pendingSpell) {
-      const total = bot.pendingSpell.combo.length * 0.45 + 0.3;
-      castCount = clamp(Math.floor((total - (bot.castEndsAt - t)) / 0.45) + 1,
-        1, bot.pendingSpell.combo.length);
+    } else if (f === bot && bot.pendingCast) {
+      // Motes only: the count grows as it types, the letters never show.
+      const letters = bot.pendingCast.spells.reduce((n, sp) => n + sp.combo.length, 0);
+      const total = botTypingSeconds(bot.pendingCast);
+      castCount = clamp(Math.floor((total - (bot.castEndsAt - t)) / BOT_TUNING.letterSeconds) + 1,
+        1, letters);
     }
-    const showCast = f === player ? player.casting : !!bot.pendingSpell;
+    const showCast = f === player ? player.casting : !!bot.pendingCast;
     fx.cast.visible = showCast && game.state === "fighting";
     if (fx.cast.visible) {
       fx.cast.position.copy(eye).add(dir.clone().multiplyScalar(f === player ? 1.15 : 0.85));
@@ -1867,6 +2029,20 @@ function updatePersistentFx(dt) {
     }
   }
 
+  // Bot power-shot telegraph at its wand tip.
+  botChargeGlow.visible = bot.charging && game.state === "fighting";
+  if (botChargeGlow.visible) {
+    botChargeGlow.position.copy(eyePos(bot))
+      .add(facingDir(bot).multiplyScalar(0.85));
+    botChargeGlow.position.y -= 0.15;
+    botChargeGlow.scale.setScalar(0.6 + bot.charge * 2.1);
+    botChargeGlow.material.opacity = 0.55 + bot.charge * 0.45;
+    botChargeGlow.rotation.y = t * 6;
+    if (Math.random() < 0.6) {
+      spawnParticles(botChargeGlow.position, 0xaad4ff, 2, 1.4, 0.35, 0.07, { gravity: 0 });
+    }
+  }
+
   // Power-shot charge glow grows with the charge.
   chargeGlow.visible = player.charging && game.state === "fighting";
   if (chargeGlow.visible) {
@@ -1889,7 +2065,7 @@ function updateBotModel() {
   if (bot.stance === "weapon" && bot.shield === "small") botHeld.smallshield.visible = true;
   const swing = bot.swingTimer > 0 ? Math.sin((0.28 - bot.swingTimer) / 0.28 * Math.PI) : 0;
   botHeld[heldKind].rotation.x = -swing * 1.6 + (bot.blocking ? -0.5 : 0);
-  if (!bot.pendingSpell) botCircle.visible = false;
+  if (!bot.pendingCast) botCircle.visible = false;
 }
 
 function updateGroundCircle() {
@@ -1930,7 +2106,8 @@ function updateHud() {
     `${player.empowered ? " · Empowered" : ""}${player.barrierHp > 0 ? ` · Barrier ${Math.ceil(player.barrierHp)}` : ""}` +
     `${player.charging ? ` · Charging ${Math.round(player.charge * 100)}%` : ""}` +
     `${delayedCasts.some((d) => d.owner === player) ? " · Delayed spell pending" : ""}`;
-  $("bot-hp").textContent = `Bot HP: ${Math.ceil(bot.hp)}${bot.casting ? " · casting…" : ""}`;
+  $("bot-hp").textContent = `Bot HP: ${Math.ceil(bot.hp)}` +
+    `${bot.casting ? " · casting…" : ""}${bot.charging ? " · charging a power shot…" : ""}`;
 
   // Buffer with per-segment quality colours.
   const bufferEl = $("buffer");
@@ -1989,6 +2166,9 @@ function frame() {
     updateFighterCommon(player, dt);
     updateFighterCommon(bot, dt);
     updateProjectiles(dt);
+    for (let i = pendingChainCasts.length - 1; i >= 0; i--) {
+      if (t >= pendingChainCasts[i].at) pendingChainCasts.splice(i, 1)[0].doCast();
+    }
     updateAreasAndEffects();
     checkUnlockAnnouncements();
     if (game.roundTime >= ROUND_SECONDS) {
@@ -2005,6 +2185,7 @@ function frame() {
   } else if (game.state === "menu" || game.state === "matchEnd") {
     for (const mesh of Object.values(viewHeld)) mesh.visible = false;
     chargeGlow.visible = false;
+    botChargeGlow.visible = false;
     for (const fx of [playerFx, botFx]) {
       fx.cast.visible = fx.hasteRing.visible = fx.barrierShell.visible = false;
       fx.empowerRing.visible = fx.delayedMarker.visible = false;
@@ -2016,7 +2197,7 @@ function frame() {
     botGroup.position.set(0, 0, -17);
     botGroup.rotation.y = Math.PI;
   }
-  if (game.state !== "menu") {
+  if (game.state !== "menu" && game.state !== "paused") {
     updatePersistentFx(dt);
     updateBotModel();
     updateGroundCircle();

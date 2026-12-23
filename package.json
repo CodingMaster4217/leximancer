@@ -1,1 +1,1 @@
-{"name":"leximancer","private":true,"scripts":{"start":"python3 -m http.server 8000","test":"node --test tests/"},"type":"module"}
+{"name": "leximancer", "private": true, "scripts": {"start": "python3 -m http.server 8000", "test": "node --test tests/*.test.mjs"}, "type": "module"}
